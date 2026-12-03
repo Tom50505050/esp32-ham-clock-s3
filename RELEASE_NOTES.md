@@ -1,8 +1,9 @@
 # ESP32-HAM-CLOCK — informacje o wydaniach
 
-Dokument obejmuje wydania **v1.2**, **v1.2a**, **v1.2b**, **v1.2c** i **v1.2d** dla platformy
-**ESP32-S3 N16R8** (16 MB flash, 8 MB PSRAM) z wyświetlaczem
-**ILI9488 na 3.5" i 4" 480×320** po SPI i panelem dotykowym XPT2046.
+Dokument obejmuje wydania **v1.2**, **v1.2a**, **v1.2b**, **v1.2c**, **v1.2d**
+oraz **v1.2e32** (fix65–fix70) dla platformy **ESP32-S3 N16R8** (16 MB flash,
+8 MB PSRAM) z wyświetlaczem **ILI9488 na 3.5" i 4" 480×320** po SPI i panelem
+dotykowym XPT2046.
 
 > **Wgrywanie przez przeglądarkę (WebSerial):**
 > https://tom50505050.github.io/esp32-ham-clock-s3/flash/ — kliknij
@@ -10,6 +11,53 @@ Dokument obejmuje wydania **v1.2**, **v1.2a**, **v1.2b**, **v1.2c** i **v1.2d** 
 > W wydaniach dostępne są **tylko te dwa pliki** — osobne obrazy `firmware.bin`,
 > `littlefs.bin`, `bootloader.bin`, `boot_app0.bin` i `partitions.bin` zostały
 > usunięte ze wszystkich wydań.
+
+---
+
+# ESP32-HAM-CLOCK v1.2e32 (tag) — stabilność i diagnostyka (fix68–fix70)
+
+Wydanie tagowane **v1.2e32** na GitHub (commit na gałęzi `main`). Wersja firmware
+w kodzie pozostaje **1.2e31-beta-fix70** — numer wydania w źródlach celowo
+niezmieniany. Poniżej wpisy poprawek **fix68–fix70**.
+
+## fix70 — diagnostyka w WWW: zawsze `core_dump`, stany stosów, mDNS
+- `/api/status` zwraca **zawsze** pole `core_dump: true|false` — od razu widać,
+  że diagnostyka działa, nawet gdy nie ma zapisanego zrzutu.
+- Nowe pola diagnostyczne:
+  - `stack_*` (GPS, UI, ISS, SONDE, PROP, CLUSTER, DNS) — high-water marks
+    stosów z `uxTaskGetStackHighWaterMark()` (minimalna liczba wolnych bajtów
+    kiedykolwiek od startu taska),
+  - `heap_largest` / `heap_blocks` — największy ciągły wolny blok i liczba
+    wolnych bloków (wskaźnik fragmentacji heapu).
+- WWW: rozwijany panel **„Diagnostics (stacks / RAM)"** pod paskiem statusu
+  (6 wersji językowych) — np. `RAM 97KB / max 47KB · stacks: ISS 23.2K UI 14.1K…`.
+- **mDNS**: urządzenie dostępne po nazwie **`esp-ham-clock.local`**
+  (działa po WiFi domowej STA i po AP).
+- Poprawka metryki: `heap_largest` liczona z **wewnętrznego DRAM**
+  (`MALLOC_CAP_INTERNAL`), a nie z PSRAM — wcześniej pokazywała mylące ~6.5 MB
+  zamiast realnego ciągłego bloku (~40–60 KB).
+
+## fix69 — krzywa procentu baterii pod ogniwo LiPo 1S (4.2 V)
+- Zgłoszone ogniwo: **BLY 102050, 3.7 V** (LiPo 1S, pełne ładowanie 4.2 V).
+- `BATTERY_VOLTAGE_MAX` 3.8 V → **4.2 V**, `BATTERY_VOLTAGE_LOW` 3.3 V → **3.5 V**.
+- Krzywa `kBatteryCurve()` rozciągnięta na 11 punktów
+  (`4.20 V = 100% … 3.00 V = 0%`) — wcześniej „100% = 3.8 V" zawyżało stan
+  naładowania przy spoczynkowym ogniwie.
+- Dzielnik 100k/100k i kalibracja (eFuse + `bat_div_cal`/`bat_off`) **bez zmian**.
+
+## fix68 — odczyt core dump po PANIC bez logu Serial
+- `#include <esp_core_dump.h>`; `diagReadCoreDump()` w setup odczytuje partycję
+  `coredump` (64 KB @ `0xFF0000`, format ELF, `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`).
+- `/api/status` oraz czerwony baner na WWW (6 języków) pokazują
+  `task/pc/cause/vaddr/backtrace` i przycisk `clearCoreDump()`.
+- Pozwala zidentyfikować przyczynę spontanicznych restartów urządzenia
+  podłączonego wyłącznie do zasilania (bez logu Serial).
+
+> Uwaga: `merged-flash.bin` kończy się na `0xFF0000` (nie nadpisuje partycji
+> `coredump`), więc istniejący zrzut przetrwa flashowanie.
+
+W ramach wydania odświeżono także kompresowane kopie stron WWW (`data/*.html.gz`),
+więc obraz LittleFS jest spójny z poprawionymi stronami panelu.
 
 ---
 
