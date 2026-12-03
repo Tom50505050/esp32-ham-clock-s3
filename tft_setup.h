@@ -152,6 +152,13 @@
 #define LOAD_FONT4
 #endif
 
+// FreeFonty (GFXFF) - uzywane w naglowkach (powitalny ekran, HAM CLOCK logo).
+// Wlacza <Fonts/GFXFF/gfxfont.h> w TFT_eSPI.h, bez tego FreeSans* nie ma
+// zdefiniowanych typow GFXglyph/GFXfont.
+#ifndef LOAD_GFXFF
+#define LOAD_GFXFF
+#endif
+
 #ifndef SMOOTH_FONT
 #define SMOOTH_FONT
 #endif

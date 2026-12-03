@@ -4,19 +4,21 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ESP32-HAM-CLOCK v1.2d</title>
-    <link rel="stylesheet" href="style.base.css?v=1.2">
-    <link rel="stylesheet" href="style.desktop.css?v=1.2" media="(min-width: 901px)">
-    <link rel="stylesheet" href="style.mobile.css?v=1.2" media="(max-width: 900px)">
-    <link rel="stylesheet" href="style.modern.css?v=1.2">
+    <title>ESP32-HAM-CLOCK v1.2e28</title>
+    <link rel="stylesheet" href="style.base.css?v=1.2e28">
+    <link rel="stylesheet" href="style.desktop.css?v=1.2e28" media="(min-width: 901px)">
+    <link rel="stylesheet" href="style.mobile.css?v=1.2e28" media="(max-width: 900px)">
+    <link rel="stylesheet" href="style.modern.css?v=1.2e28">
 </head>
 <body>
-    <div class="app-title">ESP32-HAM-CLOCK v1.2d</div>
+    <div class="app-title">ESP32-HAM-CLOCK v1.2e28</div>
     <div class="sys-status-bar">
         <span class="sys-chip"><span class="sys-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 8.5a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 15.5a5 5 0 0 1 6 0"/><circle cx="12" cy="19" r="1"/></svg></span><span class="sys-dot" id="sys-dot"></span><span id="sys-conn">connexion...</span></span>
         <span class="sys-chip"><span class="sys-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 2.5 15 0 18M12 3C9.5 5.5 9.5 18 12 21"/></svg></span>IP <b id="sys-ip-chip">--</b></span>
         <span class="sys-chip"><span class="sys-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>RAM <b id="sys-heap-chip">--</b></span>
     </div>
+        <div id="sys-coredump" style="display:none;background:#7f1d1d;color:#fecaca;border:1px solid #b91c1c;border-radius:8px;padding:8px 12px;margin:8px 0;font-size:13px;word-break:break-all;">⚠ Core dump (PANIC) &mdash; <span id="sys-cd-text"></span> <button type="button" onclick="clearCoreDump()" style="margin-left:8px;background:#b91c1c;color:#fff;border:0;border-radius:4px;padding:2px 8px;cursor:pointer;">clear</button></div>
+        <details id="sys-diag" style="margin:8px 0;border:1px solid #334155;border-radius:8px;padding:6px 10px;font-size:12px;"><summary style="cursor:pointer;color:#94a3b8;">Diagnostics (stacks / RAM)</summary><span id="sys-diag-text" style="color:#cbd5e1;word-break:break-all;">--</span></details>
     <div class="download-bar">
         <span class="download-bar-text">&#128230; Paquet du projet : sources + données + fichiers .bin</span>
         <a class="download-bar-btn" href="https://github.com/Tom50505050/esp32-ham-clock-s3" target="_blank" rel="noopener">&#11015; esp32-ham-clock-s3.zip</a>
@@ -898,8 +900,10 @@
             <div class="config-section">
                 <h3>⚡ ALERTE METEO / Weather Alert</h3>
                 <div class="form-group">
+                    <div id="wxalert-status" style="margin-top:10px;margin-bottom:6px;padding:8px 10px;background:#0b1220;border:1px solid #2a3357;border-radius:8px;font-size:13px;color:#b0b0b0;">Chargement du statut… (toutes les 5 s)</div>
                     <label style="display: flex; align-items: center; gap: 10px;">
-                        <input type="checkbox" id="weather_alert_storm_enabled" name="weather_alert_storm_enabled" style="width: auto;">
+                
+        <input type="checkbox" id="weather_alert_storm_enabled" name="weather_alert_storm_enabled" style="width: auto;">
                         <span>Activer l'alerte d'orages possibles</span>
                     </label>
                     <small>Affiche une alerte lorsque les prévisions open-météo des 6 prochaines heures indiquent un orage possible.</small>
@@ -911,57 +915,36 @@
                     </label>
                     <small>Affiche une alerte lorsque les prévisions open-météo des 6 prochaines heures indiquent un vent fort/des rafales.</small>
                 </div>
+<div class="form-group">
+                    <label style="display: flex; align-items: center; gap: 10px;">
+                        <input type="checkbox" id="weather_alert_snow_enabled" name="weather_alert_snow_enabled" style="width: auto;">
+                        <span>Activer l'alerte de neige</span>
+                    </label>
+                    <small>Affiche une alerte lorsque les prévisions open-météo des 6 prochaines heures indiquent des chutes de neige.</small>
+                </div>
                 <div class="form-group">
                     <label>Seuil d'alerte de vent (m/s) :</label>
                     <input type="number" id="weather_alert_wind_threshold_ms" name="weather_alert_wind_threshold_ms" min="1" max="60" step="0.1" value="12.0">
                     <small>Définit le seuil de vitesse du vent pour les alertes (plage 1.0-60.0 m/s).</small>
                 </div>
-            </div>
-            <div class="config-section">
-                <h3>🖼️ Icônes d'alerte (orage / vent)</h3>
-                <small>Remplace les graphiques de tempête et de vent affichés dans l'alerte plein écran. Tout fichier JPG/PNG/BMP/GIF/WEBP est mis à l'échelle 480×320 et converti en BMP 16 bits RGB565 dans le navigateur, puis envoyé à l'appareil. Par défaut : <b>burza.bmp</b> (storm) and <b>wiatr.bmp</b> (wind) from the <b>data/icon50</b> folder.</small>
-                <div style="display:flex;flex-wrap:wrap;gap:16px;margin-top:12px;">
-                    <div style="flex:1;min-width:280px;background:#0b1220;border:1px solid #2a3357;border-radius:8px;padding:10px;">
-                        <label style="font-weight:bold;">⚡ Icône orage</label>
-                        <div style="margin:8px 0;">
-                            <img id="wx-storm-preview" src="/wxicon_preview?type=storm" alt="" style="width:96px;height:96px;object-fit:contain;background:#000;border:1px solid #2a3357;image-rendering:auto;">
-                        </div>
-                        <input type="file" id="wx-storm-file" accept="image/png,image/jpeg,image/bmp,image/gif,image/webp">
-                        <small id="wx-storm-est" style="display:none;"></small>
-                        <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-                            <button type="button" class="btn" id="wx-storm-btn" style="background:#4a6a4a;">⬆️ Téléverser l'icône orage</button>
-                            <button type="button" class="btn" id="wx-storm-reset" style="background:#6a4a4a;">↩️ Par défaut</button>
-                        </div>
-                        <div id="wx-storm-status" style="margin-top:6px;color:#b0b0b0;font-size:12px;"></div>
-                    </div>
-                    <div style="flex:1;min-width:280px;background:#0b1220;border:1px solid #2a3357;border-radius:8px;padding:10px;">
-                        <label style="font-weight:bold;">💨 Icône vent</label>
-                        <div style="margin:8px 0;">
-                            <img id="wx-wind-preview" src="/wxicon_preview?type=wind" alt="" style="width:96px;height:96px;object-fit:contain;background:#000;border:1px solid #2a3357;image-rendering:auto;">
-                        </div>
-                        <input type="file" id="wx-wind-file" accept="image/png,image/jpeg,image/bmp,image/gif,image/webp">
-                        <small id="wx-wind-est" style="display:none;"></small>
-                        <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-                            <button type="button" class="btn" id="wx-wind-btn" style="background:#4a6a4a;">⬆️ Téléverser l'icône vent</button>
-                            <button type="button" class="btn" id="wx-wind-reset" style="background:#6a4a4a;">↩️ Par défaut</button>
-                        </div>
-                        <div id="wx-wind-status" style="margin-top:6px;color:#b0b0b0;font-size:12px;"></div>
-                    </div>
+<div class="form-group">
+                    <label>Seuil d'alerte de neige (cm) :</label>
+                    <input type="number" id="weather_alert_snow_threshold_cm" name="weather_alert_snow_threshold_cm" min="0.1" max="20" step="0.1" value="0.3">
+                    <small>Définit le seuil de hauteur de neige pour les alertes (plage 0.1-20.0 cm).</small>
                 </div>
-                <div class="form-group">
-                    <label>Aperçu de l'écran d'alerte complet (exactement ce que montre le TFT) :</label>
-                    <div style="background:#000;border:1px solid #2a3357;border-radius:8px;padding:6px;display:inline-block;">
-                        <canvas id="wx-alert-canvas" width="480" height="320" style="max-width:100%;height:auto;display:block;"></canvas>
-                    </div>
+                            <div class="form-group">
+                    <label>Durée d'affichage de l'alarme (s) :</label>
+                    <input type="number" id="weather_alert_display_sec" name="weather_alert_display_sec" min="2" max="60" step="1" value="12">
+                    <small>Durée d'affichage graphique et de la sirène (plage 2-60 s).</small>
                 </div>
-            </div>
+</div>
             <button type="button" class="save-btn" onclick="saveConfig()">💾 Enregistrer l'ALERTE MÉTÉO</button>
         </div>
     </div>
     
     <div id="config-page" class="page">
         <div class="config-form">
-            <h2 style="color: #e0e0e0; margin-bottom: 20px; text-align: center;">Configuration ESP32-HAM-CLOCK v1.2d</h2>
+            <h2 style="color: #e0e0e0; margin-bottom: 20px; text-align: center;">Configuration ESP32-HAM-CLOCK v1.2e28</h2>
             <form id="config-form" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
                 
                 <!-- Section: WiFi Connection -->
@@ -1611,10 +1594,10 @@
         <div class="cyd-container dx-mobile-shell propagation-mobile-shell links-mobile-shell">
             <h2 class="dx-panel-title">LINKS</h2>
             <div class="cyd-screen">
-                <h3 class="prop-section-title">ESP32-HAM-CLOCK v1.2d</h3>
+                <h3 class="prop-section-title">ESP32-HAM-CLOCK v1.2e28</h3>
                 <div class="github-release-box">
                     <div class="github-release-label">&#128190; Télécharger la dernière version</div>
-                    <div id="github-release-info" class="github-release-text">Dernière version disponible :  <strong>v1.2d</strong> publiée le <strong>23.10.2026</strong></div>
+                    <div id="github-release-info" class="github-release-text">Dernière version disponible :  <strong>v1.2e28</strong> publiée le <strong>23.10.2026</strong></div>
                     <a href="https://github.com/Tom50505050/esp32-ham-clock" target="_blank" rel="noopener" class="github-link">github.com/Tom50505050/esp32-ham-clock</a>
                     <div class="github-release-text" style="margin-top:8px">&#128230; Paquet du projet (sources + données + fichiers .bin) :<br><a href="https://github.com/Tom50505050/esp32-ham-clock-s3" class="github-link" target="_blank" rel="noopener">esp32-ham-clock-s3.zip</a></div>
                 </div>
@@ -1710,7 +1693,7 @@
 
         let linksLoaded = false;
         const loadLinks = () => {
-            // Version is hardcoded (v1.2d, 23.10.2026) - do not query the GitHub
+            // Version is hardcoded (v1.2e28, 23.10.2026) - do not query the GitHub
             // API, so the text is not overwritten with another version.
             linksLoaded = true;
             initSplashUpload();
@@ -1790,6 +1773,7 @@
             return resp;
         };
 
+                const headerSafeName = (name) => String(name).replace(/[^ -~]/g, '_') || 'file';
         let splashUploadInit = false;
         const initSplashUpload = () => {
             if (splashUploadInit) return;
@@ -1810,7 +1794,7 @@
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/octet-stream',
-                        'X-Filename': file.name,
+                        'X-Filename': headerSafeName(file.name),
                         'X-Upload-Target': 'splash'
                     },
                     body: file
@@ -1846,7 +1830,7 @@
                     updateEstimate('welcome-direct-est', blob.size);
                     estMeasureUpload('/upload_welcome', blob, {
                             'Content-Type': 'application/octet-stream',
-                            'X-Filename': name
+                            'X-Filename': headerSafeName(name)
                         })
                         .then(r => {
                             if (!r.ok) throw new Error('http ' + r.status);
@@ -1996,7 +1980,7 @@
             // Content-Length in chunks.
             estMeasureUpload(url, imgConvertedBlob, {
                     'Content-Type': 'application/octet-stream',
-                    'X-Filename': imgConvertedName,
+                    'X-Filename': headerSafeName(imgConvertedName),
                     'X-Upload-Target': target
                 })
                 .then(r => r.ok ? r.text() : Promise.reject(r.status))
@@ -2055,13 +2039,14 @@
         let wxIconInit = false;
         let wxStormImg = null;   // uploaded storm icon (HTMLImageElement)
         let wxWindImg = null;
+        let wxSnowImg = null;
         const WX_ICON_W = 480, WX_ICON_H = 320;  // alert graphic = whole screen (matches firmware)
 
-        const wxRenderAlert = (storm, img) => {
+        const wxRenderAlert = (storm, img, snow) => {
             const cv = document.getElementById('wx-alert-canvas');
             if (!cv) return;
             const ctx = cv.getContext('2d');
-            const accent = storm ? '#ff0000' : '#ff8800';
+            const accent = snow ? '#4cc9f0' : (storm ? '#ff0000' : '#ff8800');
             ctx.fillStyle = '#000';
             ctx.fillRect(0, 0, 480, 320);
             // Graphic 480x320 (fit=cover) fills the whole screen (no black bars).
@@ -2072,8 +2057,8 @@
                 ctx.drawImage(img, (WX_ICON_W - dw) / 2, (WX_ICON_H - dh) / 2, dw, dh);
             }
             // Red alert text centered on screen, on a black box.
-            const title = storm ? 'BURZA' : 'SILNY WIATR';
-            const gust = '-- m/s';
+            const title = snow ? 'OPADY SNIEGU' : (storm ? 'BURZA' : 'SILNY WIATR');
+            const gust = snow ? '-- cm' : '-- m/s';
             const in6h = 'w ciagu 6h';
             ctx.font = 'bold 32px sans-serif';
             const w1 = ctx.measureText(title).width;
@@ -2118,19 +2103,24 @@
         };
 
         const wxRefreshPreviews = () => {
-            wxLoadPreview('storm', (im) => { wxStormImg = im; wxRenderAlert(true, im); });
-            wxLoadPreview('wind', (im) => { wxWindImg = im; wxRenderAlert(false, im); });
+            wxLoadPreview('storm', (im) => { wxStormImg = im; wxRenderAlert(true, im, false); });
+            wxLoadPreview('wind', (im) => { wxWindImg = im; wxRenderAlert(false, im, false); });
+            wxLoadPreview('snow', (im) => { wxSnowImg = im; wxRenderAlert(false, im, true); });
             const sp = document.getElementById('wx-storm-preview');
             const wp = document.getElementById('wx-wind-preview');
+            const np = document.getElementById('wx-snow-preview');
             if (sp) sp.src = '/wxicon_preview?type=storm&t=' + Date.now();
             if (wp) wp.src = '/wxicon_preview?type=wind&t=' + Date.now();
+            if (np) np.src = '/wxicon_preview?type=snow&t=' + Date.now();
         };
 
         // Uploads an icon file: 480x320 RGB565 BMP (fit=cover) -> RAW POST.
         const wxUploadIcon = (type, fileInput, statusEl, btn) => {
             const file = fileInput && fileInput.files && fileInput.files[0];
             if (!file) { statusEl.textContent = "Sélectionnez un fichier image."; return; }
-            const estId = (type === 'storm') ? 'wx-storm-est' : 'wx-wind-est';
+            const estId = (type === 'storm') ? 'wx-storm-est'
+                         : (type === 'wind')  ? 'wx-wind-est'
+                                              : 'wx-snow-est';
             const url = URL.createObjectURL(file);
             const im = new Image();
             btn.disabled = true;
@@ -2150,11 +2140,13 @@
                 const rgba = c2.getImageData(0, 0, WX_ICON_W, WX_ICON_H).data;
                 URL.revokeObjectURL(url);
                 const blob = buildBmp565(rgba, WX_ICON_W, WX_ICON_H);
-                const target = (type === 'storm') ? 'wxicon_storm' : 'wxicon_wind';
+                const target = (type === 'storm') ? 'wxicon_storm'
+                                : (type === 'wind')  ? 'wxicon_wind'
+                                                     : 'wxicon_snow';
                 updateEstimate(estId, blob.size);
                 estMeasureUpload('/upload_' + target, blob, {
                         'Content-Type': 'application/octet-stream',
-                        'X-Filename': (file.name.replace(/\.[^.]+$/, '') || 'icon') + '_icon.bmp',
+                        'X-Filename': headerSafeName((file.name.replace(/\.[^.]+$/, '') || 'icon') + '_icon.bmp'),
                         'X-Upload-Target': target
                     })
                     .then(r => r.json().then(j => r.ok ? j : Promise.reject(j.message || r.status)))
@@ -2177,18 +2169,24 @@
             if (wxIconInit) return;
             const sFile = document.getElementById('wx-storm-file');
             const wFile = document.getElementById('wx-wind-file');
+            const nFile = document.getElementById('wx-snow-file');
             const sBtn = document.getElementById('wx-storm-btn');
             const wBtn = document.getElementById('wx-wind-btn');
+            const nBtn = document.getElementById('wx-snow-btn');
             const sReset = document.getElementById('wx-storm-reset');
             const wReset = document.getElementById('wx-wind-reset');
+            const nReset = document.getElementById('wx-snow-reset');
             const sStatus = document.getElementById('wx-storm-status');
             const wStatus = document.getElementById('wx-wind-status');
-            if (!sFile || !wFile) return;
+            const nStatus = document.getElementById('wx-snow-status');
+            if (!sFile || !wFile || !nFile) return;
             wxIconInit = true;
             sBtn.addEventListener('click', () => wxUploadIcon('storm', sFile, sStatus, sBtn));
             wBtn.addEventListener('click', () => wxUploadIcon('wind', wFile, wStatus, wBtn));
+            nBtn.addEventListener('click', () => wxUploadIcon('snow', nFile, nStatus, nBtn));
             sReset.addEventListener('click', () => wxResetIcon('storm', sStatus));
             wReset.addEventListener('click', () => wxResetIcon('wind', wStatus));
+            nReset.addEventListener('click', () => wxResetIcon('snow', nStatus));
             sFile.addEventListener('change', () => {
                 const f = sFile.files && sFile.files[0];
                 updateEstimate('wx-storm-est', f ? EST_BMP565_480x320 : 0);
@@ -2201,6 +2199,13 @@
                 updateEstimate('wx-wind-est', f ? EST_BMP565_480x320 : 0);
                 if (f) { const u = URL.createObjectURL(f); const im = new Image();
                     im.onload = () => { wxWindImg = im; wxRenderAlert(false, im); URL.revokeObjectURL(u); };
+                    im.onerror = () => URL.revokeObjectURL(u); im.src = u; }
+            });
+            nFile.addEventListener('change', () => {
+                const f = nFile.files && nFile.files[0];
+                updateEstimate('wx-snow-est', f ? EST_BMP565_480x320 : 0);
+                if (f) { const u = URL.createObjectURL(f); const im = new Image();
+                    im.onload = () => { wxSnowImg = im; wxRenderAlert(false, im, true); URL.revokeObjectURL(u); };
                     im.onerror = () => URL.revokeObjectURL(u); im.src = u; }
             });
             wxRefreshPreviews();
@@ -2741,8 +2746,6 @@
             if (gpsProfileElEN) gpsProfileElEN.value = (typeof data.gps_module_profile === 'string' && data.gps_module_profile.length) ? data.gps_module_profile : 'auto';
             const gpsAutoCfgElEN = document.getElementById('gps_auto_configure');
             if (gpsAutoCfgElEN) gpsAutoCfgElEN.checked = data.gps_auto_configure !== false;
-            const bleEnabledEl = document.getElementById('ble_enabled');
-            if (bleEnabledEl) bleEnabledEl.checked = data.ble_enabled === true;
             const aprsToCallElEN = document.getElementById('aprs_tocall');
             if (aprsToCallElEN) aprsToCallElEN.value = data.aprs_tocall || "APRS";
             const tnc2MonElEN = document.getElementById('aprs_tnc2_monitor');
@@ -2823,9 +2826,15 @@
             document.getElementById('aprs_alert_wx_enabled').checked = data.aprs_alert_wx_enabled === true;
             document.getElementById('weather_alert_storm_enabled').checked = data.weather_alert_storm_enabled === true;
             document.getElementById('weather_alert_wind_enabled').checked = data.weather_alert_wind_enabled === true;
+            document.getElementById('weather_alert_snow_enabled').checked = data.weather_alert_snow_enabled === true;
             const windThresholdFromApi = parseFloat(data.weather_alert_wind_threshold_ms);
             const windThresholdSafe = Number.isFinite(windThresholdFromApi) ? Math.min(60.0, Math.max(1.0, windThresholdFromApi)) : 12.0;
             document.getElementById('weather_alert_wind_threshold_ms').value = windThresholdSafe;
+            const snowThresholdFromApi = parseFloat(data.weather_alert_snow_threshold_cm);
+            const snowThresholdSafe = Number.isFinite(snowThresholdFromApi) ? Math.min(20.0, Math.max(0.1, snowThresholdFromApi)) : 0.3;
+            const snowThEl = document.getElementById('weather_alert_snow_threshold_cm');
+            document.getElementById('weather_alert_display_sec').value = parseInt(data.weather_alert_display_sec || 12, 10);
+            if (snowThEl) snowThEl.value = snowThresholdSafe;
             document.getElementById('openmeteo_url').value = (typeof data.openmeteo_url === 'string' && data.openmeteo_url.length) ? data.openmeteo_url : "https://api.open-meteo.com/v1/forecast";
             const alertDistanceFromApi = parseFloat(data.aprs_alert_distance_km);
             const alertDistanceSafe = Number.isFinite(alertDistanceFromApi) ? Math.min(500, Math.max(0.1, alertDistanceFromApi)) : 1.0;
@@ -2939,7 +2948,9 @@
                         // Save the full form (collectConfigPayload), not just the imported
                         // subset - otherwise the payload may omit wifi_ssid and the
                         // firmware would clear the WiFi configuration.
-                        saveConfig();
+                        const _importPayload = collectConfigPayload();
+                        _importPayload.__imported_from_txt = true;
+                        saveConfig(_importPayload);
                     } else {
                         alert('Settings were loaded into the form. Click "Enregistrer la configuration" to write them to the device.');
                     }
@@ -3460,7 +3471,6 @@
             user_lon: parseFloat(document.getElementById('user_lon').value) || 0,
             use_gps_if_active: document.getElementById('use_gps_if_active').checked,
             gps_enabled: (() => { const el = document.getElementById('gps_enabled'); return el ? el.checked : false; })(),
-            ble_enabled: (() => { const el = document.getElementById('ble_enabled'); return el ? el.checked : false; })(),
             gps_use_for_position: (() => { const el = document.getElementById('gps_use_for_position'); return el ? el.checked : document.getElementById('use_gps_if_active').checked; })(),
             gps_baud: (() => { const el = document.getElementById('gps_baud'); const v = el ? parseInt(el.value, 10) : 9600; return Number.isFinite(v) ? Math.min(2000000, Math.max(300, v)) : 9600; })(),
             gps_rx_pin: (() => { const el = document.getElementById('gps_rx_pin'); const v = el ? parseInt(el.value, 10) : 18; return Number.isFinite(v) ? Math.min(48, Math.max(0, v)) : 18; })(),
@@ -3538,10 +3548,23 @@
             aprs_alert_wx_enabled: document.getElementById('aprs_alert_wx_enabled').checked,
             weather_alert_storm_enabled: document.getElementById('weather_alert_storm_enabled').checked,
             weather_alert_wind_enabled: document.getElementById('weather_alert_wind_enabled').checked,
+            weather_alert_snow_enabled: document.getElementById('weather_alert_snow_enabled').checked,
             weather_alert_wind_threshold_ms: (() => {
                 const raw = parseFloat(document.getElementById('weather_alert_wind_threshold_ms').value);
                 if (!Number.isFinite(raw)) return 12.0;
                 return Math.min(60.0, Math.max(1.0, raw));
+            })(),
+            weather_alert_snow_threshold_cm: (() => {
+                const el = document.getElementById('weather_alert_snow_threshold_cm');
+                const raw = parseFloat(el ? el.value : NaN);
+                if (!Number.isFinite(raw)) return 0.3;
+                return Math.min(20.0, Math.max(0.1, raw));
+            })(),
+            weather_alert_display_sec: (() => {
+                const el = document.getElementById('weather_alert_display_sec');
+                const v = parseInt(el ? el.value : '12', 10);
+                if (!Number.isFinite(v)) return 12;
+                return Math.min(60, Math.max(2, v));
             })(),
             openmeteo_url: (() => {
                 const el = document.getElementById('openmeteo_url');
@@ -4001,18 +4024,6 @@
                 '      </div>' +
                 '    </div>' +
                 '  </div>' +
-                '  <div id="ble-module-section" class="config-section">' +
-                '    <h3>⌨️ Clavier BLE (téléphone) / LOGGER</h3>' +
-                '    <div class="form-group">' +
-                '      <label style="display:flex; align-items:center; gap:10px;">' +
-                '        <input type="checkbox" id="ble_enabled" name="ble_enabled" style="width:auto;">' +
-                '        <span>Activer BLE UART (clavier du téléphone)</span>' +
-                '      </label>' +
-                '      <small>Permet de saisir dans LOGGER depuis le téléphone via Bluetooth. Une fois activé, l\'appareil est visible en tant que <b>ESP32-HAM-CLOCK</b>.</small>' +
-                '    </div>' +
-                '    <div class="form-group" style="background:#0b1220; border:1px solid #2a3357; border-radius:8px; padding:10px; color:#b0b8c8; font-size:12px; line-height:1.6;">' +
-                '      <b>Utilisation :</b> installez <b>Serial Bluetooth Terminal</b> (Android) ou <b>nRF Connect</b>, connectez-vous à ESP32-HAM-CLOCK (service NUS) et saisissez <code>L:CALL</code> dans LOGGER' +
-                ' (ou <code>LOGGER RSTS/RSTR/FREQ/NAME/QTH</code>). Modifiez le champ depuis le téléphone ; commandes : <code>BACK</code>, <code>CLR</code>, <code>OK</code>, <code>X</code>, <code>TAB</code>.' +
                 '    </div>' +
                 '  </div>' +
                 '  <div id="bridge-btspp-section" class="config-section" style="display:none;">' +
@@ -4053,7 +4064,21 @@
                 '        <option value="11">CN3791</option>' +
                 '        <option value="12">IP5306</option>' +
                 '        <option value="13">IP5328</option>' +
-                '        <option value="14">Other / none</option>' +
+                '        <option value="14">MH-CD42</option>' +
+                '        <option value="15">TP5100</option>' +
+                '        <option value="16">CN3163</option>' +
+                '        <option value="17">CN3085</option>' +
+                '        <option value="18">CN3046</option>' +
+                '        <option value="19">LTC4054</option>' +
+                '        <option value="20">ME4054</option>' +
+                '        <option value="21">IP2325</option>' +
+                '        <option value="22">BQ25895</option>' +
+                '        <option value="23">BQ25601</option>' +
+                '        <option value="24">BQ24195</option>' +
+                '        <option value="25">SY6912</option>' +
+                '        <option value="26">LT3652</option>' +
+                '        <option value="27">CN3302</option>' +
+                '        <option value="28">Other / none</option>' +
                 '      </select>' +
                 '      <small>Charger module type &mdash; displayed on the ESP32-S3 monitor screen.</small>' +
                 '    </div>' +
@@ -4199,7 +4224,12 @@
         });
 
         // System status bar (online / IP / RAM)
-        const refreshSysStatus = () => {
+                const clearCoreDump = () => {
+            fetch('/api/coredump_clear', { method: 'POST' })
+                .then(() => { const el = document.getElementById('sys-coredump'); if (el) el.style.display = 'none'; })
+                .catch(() => {});
+        };
+                            const refreshSysStatus = () => {
             fetch('/api/status', { cache: 'no-store' })
                 .then(r => r.ok ? r.json() : Promise.reject())
                 .then(cfg => {
@@ -4208,9 +4238,42 @@
                     const ip = document.getElementById('sys-ip-chip');
                     const heap = document.getElementById('sys-heap-chip');
                     if (dot) dot.classList.add('is-online');
-                    if (conn) conn.textContent = 'en ligne';
+                    if (conn) {
+                        const benign = ['POWERON','SW_RESTART','EXT_PIN','DEEPSLEEP','UNKNOWN'];
+                        const badRst = cfg.reset_reason && !benign.includes(cfg.reset_reason);
+                        conn.textContent = (badRst || (cfg.reset_count || 0) > 1)
+                            ? 'en ligne · ' + (cfg.reset_reason || '?') + ' x' + (cfg.reset_count || 0) + ((cfg.reset_reason === 'SOFTWARE' && cfg.reset_source) ? ' (' + cfg.reset_source + ')' : '')
+                            : 'en ligne';
+                    }
                     if (ip) ip.textContent = cfg.ip || '--';
-                    if (heap) heap.textContent = cfg.heap ? (cfg.heap / 1024).toFixed(0) + ' KB' : '--';
+                                        const cdb = document.getElementById('sys-coredump');
+                    if (cdb) {
+                        if (cfg.core_dump) {
+                            const cdt = document.getElementById('sys-cd-text');
+                            const bt = (cfg.core_bt && cfg.core_bt.length) ? cfg.core_bt.join(' ') : '';
+                            if (cdt) cdt.textContent = 'task=' + (cfg.core_task || '?') + ' pc=' + (cfg.core_pc || '?') + ' cause=' + (cfg.core_cause || '?') + (bt ? '  bt: ' + bt : '');
+                            cdb.style.display = 'block';
+                        } else {
+                            cdb.style.display = 'none';
+                        }
+                    }
+                                        const diagText = document.getElementById('sys-diag-text');
+                    if (diagText) {
+                    let d = 'RAM ' + (cfg.heap ? (cfg.heap / 1024).toFixed(0) + 'KB' : '--');
+                    if (cfg.heap_largest) d += ' / max ' + (cfg.heap_largest / 1024).toFixed(0) + 'KB';
+                    d += ' · stacks:';
+                    d += (cfg.stack_iss ? ' ISS ' + (cfg.stack_iss / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_ui ? ' UI ' + (cfg.stack_ui / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_prop ? ' PROP ' + (cfg.stack_prop / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_sonde ? ' SONDE ' + (cfg.stack_sonde / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_gps ? ' GPS ' + (cfg.stack_gps / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_cluster ? ' CLUST ' + (cfg.stack_cluster / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_dns ? ' DNS ' + (cfg.stack_dns / 1024).toFixed(1) + 'K' : '');
+                    if (!cfg.stack_iss && !cfg.stack_ui && !cfg.stack_prop) d += ' --';
+                    diagText.textContent = d;
+                    }
+
+if (heap) heap.textContent = cfg.heap ? (cfg.heap / 1024).toFixed(0) + ' KB' + (cfg.min_heap ? ' (min ' + (cfg.min_heap / 1024).toFixed(0) + ')' : '') : '--';
                 })
                 .catch(() => {
                     const dot = document.getElementById('sys-dot');
@@ -4221,12 +4284,41 @@
         };
         refreshSysStatus();
         setInterval(refreshSysStatus, 10000);
+        // ===== ALERT POGODOWY: status na zywo (fix28) =====
+        const WX_LB = {coords:"Coordonnées prêtes", fetch:"Récupération OK", en:"Activé", det:"Détecté", storm:"orage", wind:"vent", snow:"neige", al:"Alerte", active:"ACTIF", none:"AUCUN", yes:"OUI", no:"NON", gust:"Rafale", snow6:"Neige (6h)", title:"Statut des alertes météo"};
+        const wxYes = (v) => v ? '<span style="color:#6f6;font-weight:bold;">' + WX_LB.yes + '</span>' : '<span style="color:#f66;font-weight:bold;">' + WX_LB.no + '</span>';
+        async function loadWeatherAlertStatus() {
+            const el = document.getElementById('wxalert-status');
+            if (!el) return;
+            try {
+                const r = await fetch('/api/weather_alert_status');
+                if (!r.ok) { el.textContent = WX_LB.al + ': HTTP ' + r.status; return; }
+                const d = await r.json();
+                const act = d.active ? '<span style="color:#ff6;font-weight:bold;">' + WX_LB.active + '</span>' : '<span style="color:#6f6;">' + WX_LB.none + '</span>';
+                el.innerHTML = '<b>&#9888; ' + WX_LB.title + ':</b><br>' +
+                    WX_LB.coords + ': ' + wxYes(d.coords_ready) +
+                    ' &nbsp;&middot;&nbsp; ' + WX_LB.fetch + ': ' + wxYes(d.fetch_ok) + (d.fetch_ok ? '' : ' (' + (d.fetch_error || '?') + ')') + (d.fetch_url ? '<br><span style="font-size:11px">' + d.fetch_url + '</span>' : '') + '<br>' +
+                    WX_LB.en + ' &#8212; ' + WX_LB.storm + ': ' + wxYes(d.storm_enabled) +
+                    ', ' + WX_LB.wind + ': ' + wxYes(d.wind_enabled) +
+                    ', ' + WX_LB.snow + ': ' + wxYes(d.snow_enabled) + '<br>' +
+                    WX_LB.det + ' &#8212; ' + WX_LB.storm + ': ' + wxYes(d.storm) +
+                    ', ' + WX_LB.wind + ': ' + wxYes(d.wind) +
+                    ', ' + WX_LB.snow + ': ' + wxYes(d.snow) +
+                    ' &nbsp; <b>' + WX_LB.al + ': ' + act + '</b>' +
+                    (d.gust_ms > 0 ? '<br>' + WX_LB.gust + ': ' + Number(d.gust_ms).toFixed(1) + ' m/s' : '') +
+                    (d.snow_cm > 0 ? ' &nbsp; ' + WX_LB.snow6 + ': ' + Number(d.snow_cm).toFixed(1) + ' cm' : '') +
+                    (d.weather_code > 0 ? ' &nbsp; WMO ' + d.weather_code : '');
+            } catch (e) { el.textContent = WX_LB.al + ': ERR'; }
+        }
+        loadWeatherAlertStatus();
+        setInterval(loadWeatherAlertStatus, 5000);
+
     </script>
-    <script src="satellite.js"></script>
+    <script src="satellite.js?v=1.2e28"></script>
     <div class="app-footer">
         Auteur du logiciel : Tomasz SP9TNV, d'après le projet de Konrad Wisniewski SP3KON.<br>
         Logiciel modifié par SP9TNV d'après le projet de Konrad Wisniewski SP3KON (avec l'aide de l'IA).<br>
-        Version actuelle du logiciel : ESP32-HAM-CLOCK v1.2d (23.10.2026).<br>
+        Version actuelle du logiciel : ESP32-HAM-CLOCK v1.2e28 (23.10.2026).<br>
         Pour toute question, contactez : SP9TNV@gmail.com
     </div>
     <div class="links-bottom-bar">

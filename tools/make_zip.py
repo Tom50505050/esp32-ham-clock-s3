@@ -20,6 +20,8 @@ ROOT_FILES = [
 DIST_BINS = [
     "merged-flash.bin",
     "merged-flash-notouch.bin",
+    "merged-flash-notext.bin",
+    "merged-flash-notouch-notext.bin",
 ]
 
 files = [f for f in ROOT_FILES if os.path.isfile(f)]

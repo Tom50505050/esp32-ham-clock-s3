@@ -1,0 +1,16 @@
+{
+  "name": "ESP32-HAM-CLOCK v1.2e31-beta-fix70 (bez dotyku i tekstu)",
+  "version": "1.2e31-beta-fix70",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "../download/merged-flash-notouch-notext.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

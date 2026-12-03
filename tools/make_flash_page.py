@@ -20,11 +20,13 @@ import shutil
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST = os.path.join(ROOT, "dist")
 FLASH = os.path.join(ROOT, "flash")
-VERSION = "1.2d"
+VERSION = "1.2e31-beta-fix70"
 
 BUILDS = [
     ("touch", "merged-flash.bin", "ESP32-HAM-CLOCK v%s (dotyk XPT2046)" % VERSION),
     ("notouch", "merged-flash-notouch.bin", "ESP32-HAM-CLOCK v%s (bez dotyku)" % VERSION),
+    ("notext", "merged-flash-notext.bin", "ESP32-HAM-CLOCK v%s (bez tekstu powitania)" % VERSION),
+    ("notouch-notext", "merged-flash-notouch-notext.bin", "ESP32-HAM-CLOCK v%s (bez dotyku i tekstu)" % VERSION),
 ]
 
 

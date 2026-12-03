@@ -3,25 +3,28 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ESP32-HAM-CLOCK v1.2d</title>
-    <link rel="stylesheet" href="style.base.css?v=1.2">
-    <link rel="stylesheet" href="style.desktop.css?v=1.2" media="(min-width: 901px)">
-    <link rel="stylesheet" href="style.mobile.css?v=1.2" media="(max-width: 900px)">
-    <link rel="stylesheet" href="style.modern.css?v=1.2">
+    <title>ESP32-HAM-CLOCK v1.2e</title>
+    <link rel="stylesheet" href="style.base.css?v=1.2e28">
+    <link rel="stylesheet" href="style.desktop.css?v=1.2e28" media="(min-width: 901px)">
+    <link rel="stylesheet" href="style.mobile.css?v=1.2e28" media="(max-width: 900px)">
+    <link rel="stylesheet" href="style.modern.css?v=1.2e28">
 </head>
 <body>
-    <div class="app-title">ESP32-HAM-CLOCK v1.2d</div>
+    <div class="app-title">ESP32-HAM-CLOCK v1.2e</div>
     <div class="sys-status-bar">
         <span class="sys-chip"><span class="sys-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 8.5a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 15.5a5 5 0 0 1 6 0"/><circle cx="12" cy="19" r="1"/></svg></span><span class="sys-dot" id="sys-dot"></span><span id="sys-conn">łączenie...</span></span>
         <span class="sys-chip"><span class="sys-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 2.5 15 0 18M12 3C9.5 5.5 9.5 18 12 21"/></svg></span>IP <b id="sys-ip-chip">--</b></span>
         <span class="sys-chip"><span class="sys-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>RAM <b id="sys-heap-chip">--</b></span>
     </div>
+        <div id="sys-coredump" style="display:none;background:#7f1d1d;color:#fecaca;border:1px solid #b91c1c;border-radius:8px;padding:8px 12px;margin:8px 0;font-size:13px;word-break:break-all;">⚠ Core dump (PANIC) &mdash; <span id="sys-cd-text"></span> <button type="button" onclick="clearCoreDump()" style="margin-left:8px;background:#b91c1c;color:#fff;border:0;border-radius:4px;padding:2px 8px;cursor:pointer;">clear</button></div>
+        <details id="sys-diag" style="margin:8px 0;border:1px solid #334155;border-radius:8px;padding:6px 10px;font-size:12px;"><summary style="cursor:pointer;color:#94a3b8;">Diagnostics (stacks / RAM)</summary><span id="sys-diag-text" style="color:#cbd5e1;word-break:break-all;">--</span></details>
     <div class="download-bar">
         <span class="download-bar-text">&#128230; Paczka projektu: źródła + data + pliki .bin</span>
         <a class="download-bar-btn" href="https://github.com/Tom50505050/esp32-ham-clock-s3" target="_blank" rel="noopener">&#11015; esp32-ham-clock-s3.zip</a>
     </div>
     <div class="nav">
         <button class="nav-btn active" onclick="showPage('dxspot')"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M5 8h14M8 8l-3 6a3 3 0 0 0 6 0zM19 8l-3 6a3 3 0 0 0 6 0z" transform="translate(-1 0)"/></svg></span><span class="nav-label">DXSPOT</span></button>
+        <button class="nav-btn" onclick="showPage('logger')"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><span class="nav-label">LOGGER</span></button>
         <button class="nav-btn" onclick="showPage('pota')"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l4 5h-3v3h3l5 6h-5v4H8v-4H3l5-6h3V8H8z"/></svg></span><span class="nav-label">POTA</span></button>
         <button class="nav-btn" onclick="showPage('hamalert')"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-6 6v3l-2 3h16l-2-3V9a6 6 0 0 0-6-6zM10 19a2 2 0 0 0 4 0"/></svg></span><span class="nav-label">HAMALERT</span></button>
         <button class="nav-btn" onclick="showPage('aprs')"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.3 7-11a7 7 0 1 0-14 0c0 5.7 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg></span><span class="nav-label">APRS</span></button>
@@ -102,6 +105,89 @@
         </div>
     </div>
     
+    <div id="logger-page" class="page">
+        <div class="cyd-container dx-mobile-shell">
+            <h2 class="dx-panel-title">&#128451; LOGGER QSO</h2>
+            <div class="cyd-screen" style="padding:14px;">
+                <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+                    <div style="flex:1.4; min-width:170px;">
+                        <label style="display:block; font-size:12px; color:#9fb0d0; margin-bottom:4px;">Znak (CALL):</label>
+                        <div style="display:flex; gap:6px;">
+                            <input type="text" id="wg_call" placeholder="np. SP9ABC" autocomplete="off" spellcheck="false" style="flex:1; min-width:0; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px; text-transform:uppercase;">
+                            <button type="button" onclick="wgLookup()" title="Pobierz dane korespondenta (QRZ.com / HamDB / callook)" style="background:#2a3357; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; cursor:pointer; font-size:15px;">&#128269;</button>
+                        </div>
+                        <div id="wg_lookup_status" style="font-size:11px; color:#8a94a8; min-height:14px; margin-top:3px;"></div>
+                    </div>
+                    <div style="flex:1; min-width:120px;">
+                        <label style="display:block; font-size:12px; color:#9fb0d0; margin-bottom:4px;">RST wyśl. / odb.:</label>
+                        <div style="display:flex; gap:6px;">
+                            <input type="text" id="wg_rsts" value="59" style="width:60px; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px;">
+                            <input type="text" id="wg_rstr" value="59" style="width:60px; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px;">
+                        </div>
+                    </div>
+                </div>
+                <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+                    <div style="flex:1; min-width:100px;">
+                        <label style="display:block; font-size:12px; color:#9fb0d0; margin-bottom:4px;">Pasmo:</label>
+                        <select id="wg_band" style="width:100%; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px;">
+                            <option value="160m">160m</option>
+                            <option value="80m">80m</option>
+                            <option value="40m" selected>40m</option>
+                            <option value="30m">30m</option>
+                            <option value="20m">20m</option>
+                            <option value="17m">17m</option>
+                            <option value="15m">15m</option>
+                            <option value="10m">10m</option>
+                            <option value="6m">6m</option>
+                        </select>
+                    </div>
+                    <div style="flex:1; min-width:100px;">
+                        <label style="display:block; font-size:12px; color:#9fb0d0; margin-bottom:4px;">Freq (MHz):</label>
+                        <input type="text" id="wg_freq" value="7.145" style="width:100%; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px;">
+                    </div>
+                    <div style="flex:1; min-width:100px;">
+                        <label style="display:block; font-size:12px; color:#9fb0d0; margin-bottom:4px;">Tryb:</label>
+                        <select id="wg_mode" style="width:100%; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px;">
+                            <option value="SSB" selected>SSB</option>
+                            <option value="USB">USB</option>
+                            <option value="LSB">LSB</option>
+                            <option value="CW">CW</option>
+                            <option value="FT8">FT8</option>
+                            <option value="RTTY">RTTY</option>
+                            <option value="AM">AM</option>
+                            <option value="FM">FM</option>
+                        </select>
+                    </div>
+                </div>
+                <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px;">
+                    <div style="flex:1; min-width:150px;">
+                        <label style="display:block; font-size:12px; color:#9fb0d0; margin-bottom:4px;">Imię (NAME):</label>
+                        <input type="text" id="wg_name" placeholder="opcjonalnie" autocomplete="off" spellcheck="false" style="width:100%; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px;">
+                    </div>
+                    <div style="flex:1; min-width:150px;">
+                        <label style="display:block; font-size:12px; color:#9fb0d0; margin-bottom:4px;">QTH:</label>
+                        <input type="text" id="wg_qth" placeholder="opcjonalnie" autocomplete="off" spellcheck="false" style="width:100%; background:#0f1630; color:#e0e8f8; border:1px solid #3b4a7a; border-radius:6px; padding:8px 10px; font-size:16px;">
+                    </div>
+                </div>
+                <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:6px;">
+                    <button type="button" onclick="wgSave()" class="btn" style="background:#1b8f4a; flex:1; min-width:140px;">&#128190; Zapisz QSO</button>
+                    <button type="button" onclick="wgClear()" class="btn" style="flex:1; min-width:100px;">Wyczyść</button>
+                    <button type="button" onclick="logbookRefresh()" class="btn" style="flex:1; min-width:100px;">&#128260; Odśwież</button>
+                </div>
+                <div class="status" id="logger-status" style="margin-top:4px; font-size:12px;">Ostatnie QSO:</div>
+                <div style="margin-top:8px; max-height:320px; overflow:auto; border:1px solid #2a3357; border-radius:8px;">
+                    <table style="width:100%; font-size:12px; border-collapse:collapse;">
+                        <thead>
+                            <tr><th style="text-align:left; padding:6px 8px; background:#0b1220;">CALL</th><th style="text-align:left; padding:6px 8px; background:#0b1220;">UTC</th><th style="text-align:left; padding:6px 8px; background:#0b1220;">BAND</th><th style="text-align:left; padding:6px 8px; background:#0b1220;">FREQ</th><th style="text-align:left; padding:6px 8px; background:#0b1220;">MODE</th><th style="text-align:left; padding:6px 8px; background:#0b1220;">NAME</th></tr>
+                        </thead>
+                        <tbody id="wg_logger_tbody"></tbody>
+                    </table>
+                    <div id="wg_logger_empty" style="padding:12px; color:#8a94a8; font-size:12px;">(brak wpisów)</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="aprs-page" class="page">
         <div class="cyd-container dx-mobile-shell aprs-mobile-shell">
             <h2 class="dx-panel-title">APRS</h2>
@@ -339,6 +425,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -362,6 +451,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -385,6 +477,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -408,6 +503,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -431,6 +529,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -454,6 +555,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -477,6 +581,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -500,6 +607,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -523,6 +633,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -546,6 +659,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -569,6 +685,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -592,6 +711,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -615,6 +737,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -638,6 +763,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -661,6 +789,9 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -684,6 +815,87 @@
                             <option value="logger">LOGGER</option>
                             <option value="iss">ISS</option>
                             <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
+                            <option value="off">OFF</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Strona 17:</label>
+                    <select id="screen_slot_17">
+                            <option value="hamclock">HAM CLOCK</option>
+                            <option value="dxcluster">DX CLUSTER</option>
+                            <option value="aprsis">APRS-IS</option>
+                            <option value="aprsradar">APRS RADAR</option>
+                            <option value="bandinfo">BAND INFO</option>
+                            <option value="sunspots">SUN SPOTS</option>
+                            <option value="weather">WEATHER</option>
+                            <option value="weatherforecast">WEATHER FORECAST</option>
+                            <option value="pota">POTA</option>
+                            <option value="hamalert">HAMALERT</option>
+                            <option value="pskmap">PSK MAP</option>
+                            <option value="matrix">MATRIX</option>
+                            <option value="systeminfo">INFORMACJE SYSTEMOWE</option>
+                            <option value="station">STACJA</option>
+                            <option value="logger">LOGGER</option>
+                            <option value="iss">ISS</option>
+                            <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
+                            <option value="off">OFF</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Strona 18:</label>
+                    <select id="screen_slot_18">
+                            <option value="hamclock">HAM CLOCK</option>
+                            <option value="dxcluster">DX CLUSTER</option>
+                            <option value="aprsis">APRS-IS</option>
+                            <option value="aprsradar">APRS RADAR</option>
+                            <option value="bandinfo">BAND INFO</option>
+                            <option value="sunspots">SUN SPOTS</option>
+                            <option value="weather">WEATHER</option>
+                            <option value="weatherforecast">WEATHER FORECAST</option>
+                            <option value="pota">POTA</option>
+                            <option value="hamalert">HAMALERT</option>
+                            <option value="pskmap">PSK MAP</option>
+                            <option value="matrix">MATRIX</option>
+                            <option value="systeminfo">INFORMACJE SYSTEMOWE</option>
+                            <option value="station">STACJA</option>
+                            <option value="logger">LOGGER</option>
+                            <option value="iss">ISS</option>
+                            <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
+                            <option value="off">OFF</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Strona 19:</label>
+                    <select id="screen_slot_19">
+                            <option value="hamclock">HAM CLOCK</option>
+                            <option value="dxcluster">DX CLUSTER</option>
+                            <option value="aprsis">APRS-IS</option>
+                            <option value="aprsradar">APRS RADAR</option>
+                            <option value="bandinfo">BAND INFO</option>
+                            <option value="sunspots">SUN SPOTS</option>
+                            <option value="weather">WEATHER</option>
+                            <option value="weatherforecast">WEATHER FORECAST</option>
+                            <option value="pota">POTA</option>
+                            <option value="hamalert">HAMALERT</option>
+                            <option value="pskmap">PSK MAP</option>
+                            <option value="matrix">MATRIX</option>
+                            <option value="systeminfo">INFORMACJE SYSTEMOWE</option>
+                            <option value="station">STACJA</option>
+                            <option value="logger">LOGGER</option>
+                            <option value="iss">ISS</option>
+                            <option value="radiosondy">RADIOSONDY</option>
+                                                        <option value="warunki">WARUNKI</option>
+                            <option value="grayline">GRAY LINE</option>
+                            <option value="moon">KSIEZYC / EME</option>
                             <option value="off">OFF</option>
                     </select>
                 </div>
@@ -741,6 +953,14 @@
                 <div class="form-group">
                     <button type="button" class="btn" onclick="resetTouchCalibration()" style="background: #d44; border-color: #a22; color: #fff;">🔄 Przywróć domyślne (DEFAULT)</button>
                     <small>Przywraca domyślne wartości kalibracji dotyku z kodu</small>
+                </div>
+                <div class="form-group">
+                    <button type="button" class="btn" onclick="toggleTouchTest()">🖱️ Test dotyku (TFT)</button>
+                    <small>Pokazuje na TFT surowe i przeliczone współrzędne dotyku. EXIT: przytrzymaj lewy-górny róg ~1,2 s (lub kliknij ponownie).</small>
+                </div>
+                <div class="form-group">
+                    <button type="button" class="btn" onclick="toggleAutoCal()">🎯 Auto-kalibracja dotyku</button>
+                    <small>Na TFT pojawią się 4 celowniki (rogi). Dotknij każdy środek. Po 4. punkcie parametry zapiszą się same.</small>
                 </div>
             </div>
 
@@ -898,8 +1118,10 @@
             <div class="config-section">
                 <h3>⚡ ALERT POGODOWY / Weather Alert</h3>
                 <div class="form-group">
+                    <div id="wxalert-status" style="margin-top:10px;margin-bottom:6px;padding:8px 10px;background:#0b1220;border:1px solid #2a3357;border-radius:8px;font-size:13px;color:#b0b0b0;">Ładowanie statusu… (co 5 s)</div>
                     <label style="display: flex; align-items: center; gap: 10px;">
-                        <input type="checkbox" id="weather_alert_storm_enabled" name="weather_alert_storm_enabled" style="width: auto;">
+                
+        <input type="checkbox" id="weather_alert_storm_enabled" name="weather_alert_storm_enabled" style="width: auto;">
                         <span>Włącz Alert o możliwych burzach</span>
                     </label>
                     <small>Alert pojawi się, jeśli prognoza (open-meteo) na najbliższe 6 godzin wskazuje możliwe burze.</small>
@@ -916,52 +1138,31 @@
                     <input type="number" id="weather_alert_wind_threshold_ms" name="weather_alert_wind_threshold_ms" min="1" max="60" step="0.1" value="12.0">
                     <small>Ustaw próg prędkości wiatru dla alertu (zakres 1.0-60.0 m/s).</small>
                 </div>
-            </div>
-            <div class="config-section">
-                <h3>🖼️ Grafiki alertu (burza / wiatr)</h3>
-                <small>Podmień grafiki burzy i wiatru pokazywane na pełnoekranowym alercie. Dowolny plik JPG/PNG/BMP/GIF/WEBP jest skalowany do 480×320 i konwertowany do BMP 16-bit RGB565 w przeglądarce, a następnie wysyłany na urządzenie. Domyślnie: <b>burza.bmp</b> (burza) i <b>wiatr.bmp</b> (wiatr) z folderu <b>data/icon50</b>.</small>
-                <div style="display:flex;flex-wrap:wrap;gap:16px;margin-top:12px;">
-                    <div style="flex:1;min-width:280px;background:#0b1220;border:1px solid #2a3357;border-radius:8px;padding:10px;">
-                        <label style="font-weight:bold;">⚡ Ikona burzy</label>
-                        <div style="margin:8px 0;">
-                            <img id="wx-storm-preview" src="/wxicon_preview?type=storm" alt="" style="width:96px;height:96px;object-fit:contain;background:#000;border:1px solid #2a3357;">
-                        </div>
-                        <input type="file" id="wx-storm-file" accept="image/png,image/jpeg,image/bmp,image/gif,image/webp">
-                        <small id="wx-storm-est" style="display:none;"></small>
-                        <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-                            <button type="button" class="btn" id="wx-storm-btn" style="background:#4a6a4a;">⬆️ Wgraj ikonę burzy</button>
-                            <button type="button" class="btn" id="wx-storm-reset" style="background:#6a4a4a;">↩️ Domyślna</button>
-                        </div>
-                        <div id="wx-storm-status" style="margin-top:6px;color:#b0b0b0;font-size:12px;"></div>
-                    </div>
-                    <div style="flex:1;min-width:280px;background:#0b1220;border:1px solid #2a3357;border-radius:8px;padding:10px;">
-                        <label style="font-weight:bold;">💨 Ikona wiatru</label>
-                        <div style="margin:8px 0;">
-                            <img id="wx-wind-preview" src="/wxicon_preview?type=wind" alt="" style="width:96px;height:96px;object-fit:contain;background:#000;border:1px solid #2a3357;">
-                        </div>
-                        <input type="file" id="wx-wind-file" accept="image/png,image/jpeg,image/bmp,image/gif,image/webp">
-                        <small id="wx-wind-est" style="display:none;"></small>
-                        <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-                            <button type="button" class="btn" id="wx-wind-btn" style="background:#4a6a4a;">⬆️ Wgraj ikonę wiatru</button>
-                            <button type="button" class="btn" id="wx-wind-reset" style="background:#6a4a4a;">↩️ Domyślna</button>
-                        </div>
-                        <div id="wx-wind-status" style="margin-top:6px;color:#b0b0b0;font-size:12px;"></div>
-                    </div>
+                <div class="form-group">
+                    <label style="display: flex; align-items: center; gap: 10px;">
+                        <input type="checkbox" id="weather_alert_snow_enabled" name="weather_alert_snow_enabled" style="width: auto;">
+                        <span>Włącz Alert o opadach śniegu</span>
+                    </label>
+                    <small>Alert pojawi się, jeśli prognoza (open-meteo) na najbliższe 6 godzin wskazuje opady śniegu.</small>
                 </div>
                 <div class="form-group">
-                    <label>Podgląd całego ekranu alertu (dokładnie to, co pokaże TFT):</label>
-                    <div style="background:#000;border:1px solid #2a3357;border-radius:8px;padding:6px;display:inline-block;">
-                        <canvas id="wx-alert-canvas" width="480" height="320" style="max-width:100%;height:auto;display:block;"></canvas>
-                    </div>
+                    <label>Próg alertu śniegu (cm):</label>
+                    <input type="number" id="weather_alert_snow_threshold_cm" name="weather_alert_snow_threshold_cm" min="0.1" max="20" step="0.1" value="0.3">
+                    <small>Ustaw próg opadu śniegu dla alertu (zakres 0.1-20.0 cm).</small>
                 </div>
-            </div>
+                            <div class="form-group">
+                    <label>Czas wyświetlania alarmu (s):</label>
+                    <input type="number" id="weather_alert_display_sec" name="weather_alert_display_sec" min="2" max="60" step="1" value="12">
+                    <small>Czas pokazywania alarmu graficznego i dźwięku buzera (zakres 2-60 s).</small>
+                </div>
+</div>
             <button type="button" class="save-btn" onclick="saveConfig()">💾 Zapisz ALERT POGODOWY</button>
         </div>
     </div>
     
     <div id="config-page" class="page">
         <div class="config-form">
-            <h2 style="color: #e0e0e0; margin-bottom: 20px; text-align: center;">Konfiguracja ESP32-HAM-CLOCK v1.2d</h2>
+            <h2 style="color: #e0e0e0; margin-bottom: 20px; text-align: center;">Konfiguracja ESP32-HAM-CLOCK v1.2e</h2>
             <form id="config-form" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
                 
                 <!-- Sekcja: Połączenie WiFi -->
@@ -1450,7 +1651,7 @@
                     <div class="form-group">
                         <label class="checkbox-label">
                             <input type="checkbox" id="aprs_tnc2_monitor" name="aprs_tnc2_monitor">
-                            Monitor APRS-TNC2 (2-liniowy, format Yaesu)
+                            Monitor APRS-TNC2 (tabela jak DX spots + komentarz)
                         </label>
                         <small>Pokazuje odebrane pakiety w dwóch liniach: nagłówek AX.25 (FROM&gt;TO,path) + treść info.</small>
                     </div>
@@ -1569,10 +1770,10 @@
         <div class="cyd-container dx-mobile-shell propagation-mobile-shell links-mobile-shell">
             <h2 class="dx-panel-title">LINKI</h2>
             <div class="cyd-screen">
-                <h3 class="prop-section-title">ESP32-HAM-CLOCK v1.2d</h3>
+                <h3 class="prop-section-title">ESP32-HAM-CLOCK v1.2e</h3>
                 <div class="github-release-box">
                     <div class="github-release-label">&#128190; Pobierz najnowsze wydanie</div>
-                    <div id="github-release-info" class="github-release-text">Najnowsza wersja do pobrania: <strong>v1.2d</strong> z dnia <strong>23.10.2026</strong></div>
+                    <div id="github-release-info" class="github-release-text">Najnowsza wersja do pobrania: <strong>v1.2e</strong> z dnia <strong>23.10.2026</strong></div>
                     <a href="https://github.com/Tom50505050/esp32-ham-clock" target="_blank" rel="noopener" class="github-link">github.com/Tom50505050/esp32-ham-clock</a>
                     <div class="github-release-text" style="margin-top:8px">&#128230; Paczka projektu (źródła + data + pliki .bin):<br><a href="https://github.com/Tom50505050/esp32-ham-clock-s3" class="github-link" target="_blank" rel="noopener">esp32-ham-clock-s3.zip</a></div>
                 </div>
@@ -1668,7 +1869,7 @@
 
         let linksLoaded = false;
         const loadLinks = () => {
-            // Wersja jest wpisana na stałe (v1.2d, 23.10.2026) - nie odpytujemy
+            // Wersja jest wpisana na stałe (v1.2e, 23.10.2026) - nie odpytujemy
             // GitHub API, żeby nie nadpisać tekstu inną/nieaktualną wersją.
             linksLoaded = true;
             initSplashUpload();
@@ -1748,6 +1949,7 @@
             return resp;
         };
 
+                const headerSafeName = (name) => String(name).replace(/[^ -~]/g, '_') || 'file';
         let splashUploadInit = false;
         const initSplashUpload = () => {
             if (splashUploadInit) return;
@@ -1768,7 +1970,7 @@
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/octet-stream',
-                        'X-Filename': file.name,
+                        'X-Filename': headerSafeName(file.name),
                         'X-Upload-Target': 'splash'
                     },
                     body: file
@@ -1804,7 +2006,7 @@
                     updateEstimate('welcome-direct-est', blob.size);
                     estMeasureUpload('/upload_welcome', blob, {
                             'Content-Type': 'application/octet-stream',
-                            'X-Filename': name
+                            'X-Filename': headerSafeName(name)
                         })
                         .then(r => {
                             if (!r.ok) throw new Error('http ' + r.status);
@@ -1956,7 +2158,7 @@
             // korpus wg Content-Length w blokach.
             estMeasureUpload(url, imgConvertedBlob, {
                     'Content-Type': 'application/octet-stream',
-                    'X-Filename': imgConvertedName,
+                    'X-Filename': headerSafeName(imgConvertedName),
                     'X-Upload-Target': target
                 })
                 .then(r => r.ok ? r.text() : Promise.reject(r.status))
@@ -2015,13 +2217,14 @@
         let wxIconInit = false;
         let wxStormImg = null;   // HTMLImageElement wgranej ikony burzy
         let wxWindImg = null;
+        let wxSnowImg = null;
         const WX_ICON_W = 480, WX_ICON_H = 320;  // grafika alertu = caly ekran (jak w firmware)
 
-        const wxRenderAlert = (storm, img) => {
+        const wxRenderAlert = (storm, img, snow) => {
             const cv = document.getElementById('wx-alert-canvas');
             if (!cv) return;
             const ctx = cv.getContext('2d');
-            const accent = storm ? '#ff0000' : '#ff8800';
+            const accent = snow ? '#4cc9f0' : (storm ? '#ff0000' : '#ff8800');
             ctx.fillStyle = '#000';
             ctx.fillRect(0, 0, 480, 320);
             // Grafika 480x320 (fit=cover) wypelnia caly ekran (bez czarnych pasow).
@@ -2033,8 +2236,8 @@
             }
             // Czerwony napis alertu wysrodkowany na ekranie - bez czarnego tla,
             // tylko ramka akcentu + napisy (grafika widoczna pod spodem).
-            const title = storm ? 'BURZA' : 'SILNY WIATR';
-            const gust = '-- m/s';
+            const title = snow ? 'OPADY SNIEGU' : (storm ? 'BURZA' : 'SILNY WIATR');
+            const gust = snow ? '-- cm' : '-- m/s';
             const in6h = 'w ciagu 6h';
             ctx.font = 'bold 32px sans-serif';
             const w1 = ctx.measureText(title).width;
@@ -2079,18 +2282,23 @@
         };
 
         const wxRefreshPreviews = () => {
-            wxLoadPreview('storm', (im) => { wxStormImg = im; wxRenderAlert(true, im); });
-            wxLoadPreview('wind', (im) => { wxWindImg = im; wxRenderAlert(false, im); });
+            wxLoadPreview('storm', (im) => { wxStormImg = im; wxRenderAlert(true, im, false); });
+            wxLoadPreview('wind', (im) => { wxWindImg = im; wxRenderAlert(false, im, false); });
+            wxLoadPreview('snow', (im) => { wxSnowImg = im; wxRenderAlert(false, im, true); });
             const sp = document.getElementById('wx-storm-preview');
             const wp = document.getElementById('wx-wind-preview');
+            const np = document.getElementById('wx-snow-preview');
             if (sp) sp.src = '/wxicon_preview?type=storm&t=' + Date.now();
             if (wp) wp.src = '/wxicon_preview?type=wind&t=' + Date.now();
+            if (np) np.src = '/wxicon_preview?type=snow&t=' + Date.now();
         };
 
         const wxUploadIcon = (type, fileInput, statusEl, btn) => {
             const file = fileInput && fileInput.files && fileInput.files[0];
             if (!file) { statusEl.textContent = "Wybierz plik obrazu."; return; }
-            const estId = (type === 'storm') ? 'wx-storm-est' : 'wx-wind-est';
+            const estId = (type === 'storm') ? 'wx-storm-est'
+                         : (type === 'wind')  ? 'wx-wind-est'
+                                              : 'wx-snow-est';
             const url = URL.createObjectURL(file);
             const im = new Image();
             btn.disabled = true;
@@ -2110,11 +2318,13 @@
                 const rgba = c2.getImageData(0, 0, WX_ICON_W, WX_ICON_H).data;
                 URL.revokeObjectURL(url);
                 const blob = buildBmp565(rgba, WX_ICON_W, WX_ICON_H);
-                const target = (type === 'storm') ? 'wxicon_storm' : 'wxicon_wind';
+                const target = (type === 'storm') ? 'wxicon_storm'
+                                : (type === 'wind')  ? 'wxicon_wind'
+                                                     : 'wxicon_snow';
                 updateEstimate(estId, blob.size);
                 estMeasureUpload('/upload_' + target, blob, {
                         'Content-Type': 'application/octet-stream',
-                        'X-Filename': (file.name.replace(/\.[^.]+$/, '') || 'icon') + '_icon.bmp',
+                        'X-Filename': headerSafeName((file.name.replace(/\.[^.]+$/, '') || 'icon') + '_icon.bmp'),
                         'X-Upload-Target': target
                     })
                     .then(r => r.json().then(j => r.ok ? j : Promise.reject(j.message || r.status)))
@@ -2137,30 +2347,43 @@
             if (wxIconInit) return;
             const sFile = document.getElementById('wx-storm-file');
             const wFile = document.getElementById('wx-wind-file');
+            const nFile = document.getElementById('wx-snow-file');
             const sBtn = document.getElementById('wx-storm-btn');
             const wBtn = document.getElementById('wx-wind-btn');
+            const nBtn = document.getElementById('wx-snow-btn');
             const sReset = document.getElementById('wx-storm-reset');
             const wReset = document.getElementById('wx-wind-reset');
+            const nReset = document.getElementById('wx-snow-reset');
             const sStatus = document.getElementById('wx-storm-status');
             const wStatus = document.getElementById('wx-wind-status');
-            if (!sFile || !wFile) return;
+            const nStatus = document.getElementById('wx-snow-status');
+            if (!sFile || !wFile || !nFile) return;
             wxIconInit = true;
             sBtn.addEventListener('click', () => wxUploadIcon('storm', sFile, sStatus, sBtn));
             wBtn.addEventListener('click', () => wxUploadIcon('wind', wFile, wStatus, wBtn));
+            nBtn.addEventListener('click', () => wxUploadIcon('snow', nFile, nStatus, nBtn));
             sReset.addEventListener('click', () => wxResetIcon('storm', sStatus));
             wReset.addEventListener('click', () => wxResetIcon('wind', wStatus));
+            nReset.addEventListener('click', () => wxResetIcon('snow', nStatus));
             sFile.addEventListener('change', () => {
                 const f = sFile.files && sFile.files[0];
                 updateEstimate('wx-storm-est', f ? EST_BMP565_480x320 : 0);
                 if (f) { const u = URL.createObjectURL(f); const im = new Image();
-                    im.onload = () => { wxStormImg = im; wxRenderAlert(true, im); URL.revokeObjectURL(u); };
+                    im.onload = () => { wxStormImg = im; wxRenderAlert(true, im, false); URL.revokeObjectURL(u); };
                     im.onerror = () => URL.revokeObjectURL(u); im.src = u; }
             });
             wFile.addEventListener('change', () => {
                 const f = wFile.files && wFile.files[0];
                 updateEstimate('wx-wind-est', f ? EST_BMP565_480x320 : 0);
                 if (f) { const u = URL.createObjectURL(f); const im = new Image();
-                    im.onload = () => { wxWindImg = im; wxRenderAlert(false, im); URL.revokeObjectURL(u); };
+                    im.onload = () => { wxWindImg = im; wxRenderAlert(false, im, false); URL.revokeObjectURL(u); };
+                    im.onerror = () => URL.revokeObjectURL(u); im.src = u; }
+            });
+            nFile.addEventListener('change', () => {
+                const f = nFile.files && nFile.files[0];
+                updateEstimate('wx-snow-est', f ? EST_BMP565_480x320 : 0);
+                if (f) { const u = URL.createObjectURL(f); const im = new Image();
+                    im.onload = () => { wxSnowImg = im; wxRenderAlert(false, im, true); URL.revokeObjectURL(u); };
                     im.onerror = () => URL.revokeObjectURL(u); im.src = u; }
             });
             wxRefreshPreviews();
@@ -2210,6 +2433,8 @@
                 loadLinks();
             } else if (page === "satellite") {
                 window.dispatchEvent(new Event('satellite:enter'));
+            } else if (page === "logger") {
+                logbookRefresh();
             }
         }
         
@@ -2505,13 +2730,13 @@
             document.getElementById('status').textContent = "Wyświetlono " + filtered.length + " spotów";
         }
         
-        const screenOptionsDefault = ["hamclock", "dxcluster", "aprsis", "aprsradar", "bandinfo", "sunspots", "weather", "weatherforecast", "pota", "hamalert", "pskmap", "matrix", "systeminfo", "station", "logger", "iss"];
+        const screenOptionsDefault = ["hamclock", "dxcluster", "aprsis", "aprsradar", "bandinfo", "sunspots", "weather", "weatherforecast", "pota", "hamalert", "pskmap", "matrix", "systeminfo", "station", "logger", "iss", "warunki", "grayline", "moon"];
 
         // Aliasy starych kodow ekranow -> wartosci <option> (zapobiega pustym polom).
         const screenCodeAliases = { solarindex: "bandinfo", propagacja: "sunspots", forecast: "weatherforecast", pskreporter: "pskmap", unlishunter: "systeminfo" };
         const applyScreenOrderToUI = (order) => {
             const arr = Array.isArray(order) && order.length ? order : screenOptionsDefault;
-            for (let i = 0; i < 16; i++) {
+            for (let i = 0; i < 19; i++) {
                 const sel = document.getElementById(`screen_slot_${i+1}`);
                 if (!sel) continue;
                 let code = arr[i] || screenOptionsDefault[i] || "off";
@@ -2523,7 +2748,7 @@
 
         const readScreenOrderFromUI = () => {
             const arr = [];
-            for (let i = 0; i < 16; i++) {
+            for (let i = 0; i < 19; i++) {
                 const sel = document.getElementById(`screen_slot_${i+1}`);
                 arr.push(sel ? sel.value : "off");
             }
@@ -2557,17 +2782,45 @@
                 .then(r => r.json())
                 .then(d => {
                     const box = document.getElementById('logbook_list');
-                    if (!box) return;
-                    if (!d.qso || !d.qso.length) { box.innerHTML = '<small>(brak wpisow)</small>'; return; }
-                    let html = '<table style="width:100%; font-size:12px; border-collapse:collapse;">'
-                        + '<tr><th>CALL</th><th>DATE</th><th>UTC</th><th>BAND</th><th>FREQ</th><th>MODE</th><th>NAME</th><th>QTH</th></tr>';
-                    for (const q of d.qso) {
-                        html += '<tr><td>' + (q.call||'') + '</td><td>' + (q.date||'') + '</td><td>' + (q.time||'')
-                             + '</td><td>' + (q.band||'') + '</td><td>' + (q.freq||'') + '</td><td>' + (q.mode||'')
-                             + '</td><td>' + (q.name||'') + '</td><td>' + (q.qth||'') + '</td></tr>';
+                    if (box) {
+                        if (!d.qso || !d.qso.length) { box.innerHTML = '<small>(brak wpisow)</small>'; }
+                        else {
+                            let html = '<table style="width:100%; font-size:12px; border-collapse:collapse;">'
+                                + '<tr><th>CALL</th><th>DATE</th><th>UTC</th><th>BAND</th><th>FREQ</th><th>MODE</th><th>NAME</th><th>QTH</th></tr>';
+                            for (const q of d.qso) {
+                                html += '<tr><td>' + (q.call||'') + '</td><td>' + (q.date||'') + '</td><td>' + (q.time||'')
+                                     + '</td><td>' + (q.band||'') + '</td><td>' + (q.freq||'') + '</td><td>' + (q.mode||'')
+                                     + '</td><td>' + (q.name||'') + '</td><td>' + (q.qth||'') + '</td></tr>';
+                            }
+                            html += '</table>';
+                            box.innerHTML = html;
+                        }
                     }
-                    html += '</table>';
-                    box.innerHTML = html;
+                    // Tabela na stronie LOGGER (nawigacja główna).
+                    const tbody = document.getElementById('wg_logger_tbody');
+                    const empty = document.getElementById('wg_logger_empty');
+                    if (tbody) {
+                        if (!d.qso || !d.qso.length) {
+                            tbody.innerHTML = '';
+                            if (empty) empty.style.display = 'block';
+                        } else {
+                            let rows = '';
+                            const from = Math.max(0, d.qso.length - 20);
+                            for (let i = d.qso.length - 1; i >= from; i--) {
+                                const q = d.qso[i];
+                                rows += '<tr><td style="padding:5px 8px; border-top:1px solid #1c2340;">' + (q.call||'')
+                                     + '</td><td style="padding:5px 8px; border-top:1px solid #1c2340;">' + (q.date||'') + ' ' + (q.time||'')
+                                     + '</td><td style="padding:5px 8px; border-top:1px solid #1c2340;">' + (q.band||'')
+                                     + '</td><td style="padding:5px 8px; border-top:1px solid #1c2340;">' + (q.freq||'')
+                                     + '</td><td style="padding:5px 8px; border-top:1px solid #1c2340;">' + (q.mode||'')
+                                     + '</td><td style="padding:5px 8px; border-top:1px solid #1c2340;">' + (q.name||'') + '</td></tr>';
+                            }
+                            tbody.innerHTML = rows;
+                            if (empty) empty.style.display = 'none';
+                        }
+                    }
+                    const st = document.getElementById('logger-status');
+                    if (st) st.textContent = 'Ostatnie QSO (' + (d.count||0) + '):';
                 })
                 .catch(() => {});
         };
@@ -2577,6 +2830,117 @@
                 .then(r => r.json()).then(() => logbookRefresh())
                 .catch(() => alert('Blad polaczenia'));
         };
+
+        // ---- LOGGER jak na ekranie ESP32 (formularz QSO) ----
+        const WG_BAND_FREQ = {
+            '160m': '1.840', '80m': '3.700', '40m': '7.145', '30m': '10.120',
+            '20m': '14.200', '17m': '18.100', '15m': '21.200', '10m': '28.500', '6m': '50.150'
+        };
+        const bindWgFreq = () => {
+            const band = document.getElementById('wg_band');
+            const freq = document.getElementById('wg_freq');
+            if (band && freq) band.addEventListener('change', () => {
+                if (WG_BAND_FREQ[band.value]) freq.value = WG_BAND_FREQ[band.value];
+            });
+        };
+        // --- LOGGER QSO: sciaganie danych korespondenta (tak jak ekran STACJA:
+        // QRZ.com -> HamDB -> callook; /api/callsign_lookup w firmware) ---
+        let wgLookupTimer = null;
+        let wgLookupSeq = 0;
+        let wgLookupLastCall = '';
+        const wgLookup = () => {
+            const id = (x) => document.getElementById(x);
+            const st = id('wg_lookup_status');
+            const call = (id('wg_call') ? id('wg_call').value : '').trim().toUpperCase();
+            if (!call || call.length < 3 || !/^[A-Z0-9\/\-]{3,}$/.test(call)) {
+                if (st) st.textContent = '';
+                return;
+            }
+            // Nowy znak -> dane poprzedniego korespondenta nie moga zostac.
+            if (wgLookupLastCall !== '' && wgLookupLastCall !== call) {
+                if (id('wg_name')) id('wg_name').value = '';
+                if (id('wg_qth'))  id('wg_qth').value  = '';
+            }
+            wgLookupLastCall = call;
+            const seq = ++wgLookupSeq;
+            if (st) st.textContent = 'Szukanie ' + call + '…';
+            fetch('/api/callsign_lookup?call=' + encodeURIComponent(call))
+                .then(r => r.json())
+                .then(d => {
+                    if (seq !== wgLookupSeq) return;   // nieaktualna odpowiedz
+                    const n = id('wg_name');
+                    const q = id('wg_qth');
+                    if (d.status === 'ok') {
+                        if (n) n.value = d.name || '';
+                        if (q) q.value = d.qth || '';
+                        const src = (d.source || '');
+                        let info = '✓ ' + src;
+                        if (d.country) info += ' • ' + d.country;
+                        if (d.grid) info += ' • ' + d.grid;
+                        if (st) st.textContent = info;
+                    } else {
+                        if (n) n.value = '';
+                        if (q) q.value = '';
+                        if (st) st.textContent = 'Brak danych dla ' + call;
+                    }
+                })
+                .catch(() => { if (st) st.textContent = 'Błąd połączenia'; });
+        };
+        const bindWgLookup = () => {
+            const c = document.getElementById('wg_call');
+            if (!c) return;
+            c.addEventListener('input', () => {
+                clearTimeout(wgLookupTimer);
+                wgLookupTimer = setTimeout(() => {
+                    if (c.value.trim().length >= 3) wgLookup();
+                }, 800);
+            });
+        };
+        const wgClear = () => {
+            const id = (x) => document.getElementById(x);
+            if (id('wg_call')) id('wg_call').value = '';
+            if (id('wg_rsts')) id('wg_rsts').value = '59';
+            if (id('wg_rstr')) id('wg_rstr').value = '59';
+            if (id('wg_band')) id('wg_band').value = '40m';
+            if (id('wg_freq')) id('wg_freq').value = WG_BAND_FREQ['40m'];
+            if (id('wg_mode')) id('wg_mode').value = 'SSB';
+            if (id('wg_name')) id('wg_name').value = '';
+            if (id('wg_qth'))  id('wg_qth').value = '';
+        };
+        const wgSave = () => {
+            const id = (x) => document.getElementById(x);
+            const call = (id('wg_call') ? id('wg_call').value : '').trim().toUpperCase();
+            if (!call) { alert('Podaj znak (CALL)'); return; }
+            const body = {
+                call,
+                rstSent: id('wg_rsts') ? id('wg_rsts').value.trim() : '59',
+                rstRcvd: id('wg_rstr') ? id('wg_rstr').value.trim() : '59',
+                band:    id('wg_band') ? id('wg_band').value : '',
+                freq:    id('wg_freq') ? id('wg_freq').value.trim() : '',
+                mode:    id('wg_mode') ? id('wg_mode').value : '',
+                name:    id('wg_name') ? id('wg_name').value.trim() : '',
+                qth:     id('wg_qth')  ? id('wg_qth').value.trim() : ''
+            };
+            fetch('/api/logbook_add', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            })
+                .then(r => r.json())
+                .then(d => {
+                    if (d.status === 'ok') {
+                        alert('Zapisano QSO: ' + call + '  (' + d.count + ' QSO)');
+                        wgClear();
+                        logbookRefresh();
+                    } else {
+                        alert('Blad zapisu: ' + (d.message || '?'));
+                    }
+                })
+                .catch(() => alert('Blad polaczenia z urzadzeniem'));
+        };
+        const wgRefresh = () => logbookRefresh();
+        document.addEventListener('DOMContentLoaded', bindWgFreq);
+        document.addEventListener('DOMContentLoaded', bindWgLookup);
 
         const normalizeAprsAlertInput = (value) => {
             const src = (value || "").toUpperCase();
@@ -2717,8 +3081,6 @@
             if (gpsProfileEl) gpsProfileEl.value = (typeof data.gps_module_profile === 'string' && data.gps_module_profile.length) ? data.gps_module_profile : 'auto';
             const gpsAutoCfgEl = document.getElementById('gps_auto_configure');
             if (gpsAutoCfgEl) gpsAutoCfgEl.checked = data.gps_auto_configure !== false;
-            const bleEnabledEl = document.getElementById('ble_enabled');
-            if (bleEnabledEl) bleEnabledEl.checked = data.ble_enabled === true;
             document.getElementById('qrz_user').value = data.qrz_user || "";
             document.getElementById('qrz_pass').value = data.qrz_pass || "";
             document.getElementById('qrz_api_key').value = data.qrz_api_key || "";
@@ -2799,9 +3161,15 @@
             document.getElementById('aprs_alert_wx_enabled').checked = data.aprs_alert_wx_enabled === true;
             document.getElementById('weather_alert_storm_enabled').checked = data.weather_alert_storm_enabled === true;
             document.getElementById('weather_alert_wind_enabled').checked = data.weather_alert_wind_enabled === true;
+            document.getElementById('weather_alert_snow_enabled').checked = data.weather_alert_snow_enabled === true;
             const windThresholdFromApi = parseFloat(data.weather_alert_wind_threshold_ms);
             const windThresholdSafe = Number.isFinite(windThresholdFromApi) ? Math.min(60.0, Math.max(1.0, windThresholdFromApi)) : 12.0;
             document.getElementById('weather_alert_wind_threshold_ms').value = windThresholdSafe;
+            const snowThresholdFromApi = parseFloat(data.weather_alert_snow_threshold_cm);
+            const snowThresholdSafe = Number.isFinite(snowThresholdFromApi) ? Math.min(20.0, Math.max(0.1, snowThresholdFromApi)) : 0.3;
+            const snowThEl = document.getElementById('weather_alert_snow_threshold_cm');
+            document.getElementById('weather_alert_display_sec').value = parseInt(data.weather_alert_display_sec || 12, 10);
+            if (snowThEl) snowThEl.value = snowThresholdSafe;
             document.getElementById('openmeteo_url').value = (typeof data.openmeteo_url === 'string' && data.openmeteo_url.length) ? data.openmeteo_url : "https://api.open-meteo.com/v1/forecast";
             const alertDistanceFromApi = parseFloat(data.aprs_alert_distance_km);
             const alertDistanceSafe = Number.isFinite(alertDistanceFromApi) ? Math.min(500, Math.max(0.1, alertDistanceFromApi)) : 1.0;
@@ -2915,7 +3283,9 @@
                         // Zapisujemy pelny formularz (collectConfigPayload), a nie sam
                         // importowany podzbior - inaczej payload moglby nie zawierac
                         // wifi_ssid i firmware wyczyscilby konfiguracje WiFi.
-                        saveConfig();
+                        const _importPayload = collectConfigPayload();
+                        _importPayload.__imported_from_txt = true;
+                        saveConfig(_importPayload);
                     } else {
                         alert('Ustawienia zostały wczytane do formularza. Kliknij "Zapisz Konfigurację", aby zapisać je do urządzenia.');
                     }
@@ -3216,20 +3586,6 @@
             '      </div>' +
             '    </div>' +
             '  </div>' +
-            '  <div id="ble-module-section" class="config-section">' +
-            '    <h3>⌨️ Klawiatura BLE (telefon) / LOGGER</h3>' +
-            '    <div class="form-group">' +
-            '      <label style="display:flex; align-items:center; gap:10px;">' +
-            '        <input type="checkbox" id="ble_enabled" name="ble_enabled" style="width:auto;">' +
-            '        <span>Włącz BLE UART (klawiatura z telefonu)</span>' +
-            '      </label>' +
-            '      <small>Umożliwia wpisywanie w LOGGER z telefonu przez Bluetooth. Po włączeniu urządzenie widoczne jest jako <b>ESP32-HAM-CLOCK</b>.</small>' +
-            '    </div>' +
-            '    <div class="form-group" style="background:#0b1220; border:1px solid #2a3357; border-radius:8px; padding:10px; color:#b0b8c8; font-size:12px; line-height:1.6;">' +
-            '      <b>Jak używać:</b> zainstaluj na telefonie aplikację <b>Serial Bluetooth Terminal</b> (Android) lub <b>nRF Connect</b>, połącz się z ESP32-HAM-CLOCK (usługa NUS), a w LOGGER wpisz <code>L:CALL</code>' +
-            ' (lub <code>LOGGER RSTS/RSTR/FREQ/NAME/QTH</code>). Pole edytujesz z telefonu; komendy: <code>BACK</code>, <code>CLR</code>, <code>OK</code>, <code>X</code>, <code>TAB</code>.' +
-            '    </div>' +
-            '  </div>' +
             '  <div id="bridge-btspp-section" class="config-section" style="display:none;">' +
             '    <h3>ESP32-BRIDGE-Bluetooth SPP</h3>' +
             '    <div class="form-group" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">' +
@@ -3268,7 +3624,21 @@
             '        <option value="11">CN3791</option>' +
             '        <option value="12">IP5306</option>' +
             '        <option value="13">IP5328</option>' +
-            '        <option value="14">Inny / brak</option>' +
+            '        <option value="14">MH-CD42</option>' +
+            '        <option value="15">TP5100</option>' +
+            '        <option value="16">CN3163</option>' +
+            '        <option value="17">CN3085</option>' +
+            '        <option value="18">CN3046</option>' +
+            '        <option value="19">LTC4054</option>' +
+            '        <option value="20">ME4054</option>' +
+            '        <option value="21">IP2325</option>' +
+            '        <option value="22">BQ25895</option>' +
+            '        <option value="23">BQ25601</option>' +
+            '        <option value="24">BQ24195</option>' +
+            '        <option value="25">SY6912</option>' +
+            '        <option value="26">LT3652</option>' +
+            '        <option value="27">CN3302</option>' +
+            '        <option value="28">Inny / brak</option>' +
             '      </select>' +
             '      <small>Typ modułu ładowania akumulatora — wyświetlany na ekranie monitora ESP32-S3.</small>' +
             '    </div>' +
@@ -4028,7 +4398,6 @@
             user_lon: parseFloat(document.getElementById('user_lon').value) || 0,
             use_gps_if_active: document.getElementById('use_gps_if_active').checked,
             gps_enabled: (() => { const el = document.getElementById('gps_enabled'); return el ? el.checked : false; })(),
-            ble_enabled: (() => { const el = document.getElementById('ble_enabled'); return el ? el.checked : false; })(),
             gps_use_for_position: (() => { const el = document.getElementById('gps_use_for_position'); return el ? el.checked : document.getElementById('use_gps_if_active').checked; })(),
             gps_baud: (() => { const el = document.getElementById('gps_baud'); const v = el ? parseInt(el.value, 10) : 9600; return Number.isFinite(v) ? Math.min(2000000, Math.max(300, v)) : 9600; })(),
             gps_rx_pin: (() => { const el = document.getElementById('gps_rx_pin'); const v = el ? parseInt(el.value, 10) : 18; return Number.isFinite(v) ? Math.min(48, Math.max(0, v)) : 18; })(),
@@ -4106,10 +4475,23 @@
             aprs_alert_wx_enabled: document.getElementById('aprs_alert_wx_enabled').checked,
             weather_alert_storm_enabled: document.getElementById('weather_alert_storm_enabled').checked,
             weather_alert_wind_enabled: document.getElementById('weather_alert_wind_enabled').checked,
+            weather_alert_snow_enabled: document.getElementById('weather_alert_snow_enabled').checked,
             weather_alert_wind_threshold_ms: (() => {
                 const raw = parseFloat(document.getElementById('weather_alert_wind_threshold_ms').value);
                 if (!Number.isFinite(raw)) return 12.0;
                 return Math.min(60.0, Math.max(1.0, raw));
+            })(),
+            weather_alert_snow_threshold_cm: (() => {
+                const el = document.getElementById('weather_alert_snow_threshold_cm');
+                const raw = parseFloat(el ? el.value : NaN);
+                if (!Number.isFinite(raw)) return 0.3;
+                return Math.min(20.0, Math.max(0.1, raw));
+            })(),
+            weather_alert_display_sec: (() => {
+                const el = document.getElementById('weather_alert_display_sec');
+                const v = parseInt(el ? el.value : '12', 10);
+                if (!Number.isFinite(v)) return 12;
+                return Math.min(60, Math.max(2, v));
             })(),
             openmeteo_url: (() => {
                 const el = document.getElementById('openmeteo_url');
@@ -4168,6 +4550,20 @@
                 loadConfig();
             })
             .catch(() => alert("Błąd resetowania rotacji TFT"));
+        };
+
+        const toggleAutoCal = () => {
+            fetch('/api/touch_autocal', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => alert(d && d.active ? 'Auto-kalibracja WLACZONA: dotknij 4 celowniki na TFT' : 'Auto-kalibracja wylaczona'))
+                .catch(() => alert('Blad lacznia z urzadzeniem'));
+        };
+
+        const toggleTouchTest = () => {
+            fetch('/api/touch_test', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => alert(d && d.active ? 'Test dotyku WLACZONY - zobacz ekran TFT. EXIT: lewy-gorny rog.' : 'Test dotyku wylaczony'))
+                .catch(() => alert('Blad lacznia z urzadzeniem'));
         };
 
         const resetTouchCalibration = () => {
@@ -4297,7 +4693,12 @@
         readContinentFilters();
 
         // Pasek statusu systemu (online / IP / RAM)
-        const refreshSysStatus = () => {
+                const clearCoreDump = () => {
+            fetch('/api/coredump_clear', { method: 'POST' })
+                .then(() => { const el = document.getElementById('sys-coredump'); if (el) el.style.display = 'none'; })
+                .catch(() => {});
+        };
+                            const refreshSysStatus = () => {
             fetch('/api/status', { cache: 'no-store' })
                 .then(r => r.ok ? r.json() : Promise.reject())
                 .then(cfg => {
@@ -4306,9 +4707,42 @@
                     const ip = document.getElementById('sys-ip-chip');
                     const heap = document.getElementById('sys-heap-chip');
                     if (dot) dot.classList.add('is-online');
-                    if (conn) conn.textContent = 'online';
+                    if (conn) {
+                        const benign = ['POWERON','SW_RESTART','EXT_PIN','DEEPSLEEP','UNKNOWN'];
+                        const badRst = cfg.reset_reason && !benign.includes(cfg.reset_reason);
+                        conn.textContent = (badRst || (cfg.reset_count || 0) > 1)
+                            ? 'online · ' + (cfg.reset_reason || '?') + ' x' + (cfg.reset_count || 0) + ((cfg.reset_reason === 'SOFTWARE' && cfg.reset_source) ? ' (' + cfg.reset_source + ')' : '')
+                            : 'online';
+                    }
                     if (ip) ip.textContent = cfg.ip || '--';
-                    if (heap) heap.textContent = cfg.heap ? (cfg.heap / 1024).toFixed(0) + ' KB' : '--';
+                                        const cdb = document.getElementById('sys-coredump');
+                    if (cdb) {
+                        if (cfg.core_dump) {
+                            const cdt = document.getElementById('sys-cd-text');
+                            const bt = (cfg.core_bt && cfg.core_bt.length) ? cfg.core_bt.join(' ') : '';
+                            if (cdt) cdt.textContent = 'task=' + (cfg.core_task || '?') + ' pc=' + (cfg.core_pc || '?') + ' cause=' + (cfg.core_cause || '?') + (bt ? '  bt: ' + bt : '');
+                            cdb.style.display = 'block';
+                        } else {
+                            cdb.style.display = 'none';
+                        }
+                    }
+                                        const diagText = document.getElementById('sys-diag-text');
+                    if (diagText) {
+                    let d = 'RAM ' + (cfg.heap ? (cfg.heap / 1024).toFixed(0) + 'KB' : '--');
+                    if (cfg.heap_largest) d += ' / max ' + (cfg.heap_largest / 1024).toFixed(0) + 'KB';
+                    d += ' · stacks:';
+                    d += (cfg.stack_iss ? ' ISS ' + (cfg.stack_iss / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_ui ? ' UI ' + (cfg.stack_ui / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_prop ? ' PROP ' + (cfg.stack_prop / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_sonde ? ' SONDE ' + (cfg.stack_sonde / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_gps ? ' GPS ' + (cfg.stack_gps / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_cluster ? ' CLUST ' + (cfg.stack_cluster / 1024).toFixed(1) + 'K' : '');
+                    d += (cfg.stack_dns ? ' DNS ' + (cfg.stack_dns / 1024).toFixed(1) + 'K' : '');
+                    if (!cfg.stack_iss && !cfg.stack_ui && !cfg.stack_prop) d += ' --';
+                    diagText.textContent = d;
+                    }
+
+if (heap) heap.textContent = cfg.heap ? (cfg.heap / 1024).toFixed(0) + ' KB' + (cfg.min_heap ? ' (min ' + (cfg.min_heap / 1024).toFixed(0) + ')' : '') : '--';
                 })
                 .catch(() => {
                     const dot = document.getElementById('sys-dot');
@@ -4319,12 +4753,41 @@
         };
         refreshSysStatus();
         setInterval(refreshSysStatus, 10000);
+        // ===== ALERT POGODOWY: status na zywo (fix28) =====
+        const WX_LB = {coords:"Współrzędne gotowe", fetch:"Pobranie OK", en:"Włączone", det:"Wykryte", storm:"burza", wind:"wiatr", snow:"śnieg", al:"Alert", active:"AKTYWNY", none:"BRAK", yes:"TAK", no:"NIE", gust:"Poryw wiatru", snow6:"Śnieg (6h)", title:"Status alertów pogodowych"};
+        const wxYes = (v) => v ? '<span style="color:#6f6;font-weight:bold;">' + WX_LB.yes + '</span>' : '<span style="color:#f66;font-weight:bold;">' + WX_LB.no + '</span>';
+        async function loadWeatherAlertStatus() {
+            const el = document.getElementById('wxalert-status');
+            if (!el) return;
+            try {
+                const r = await fetch('/api/weather_alert_status');
+                if (!r.ok) { el.textContent = WX_LB.al + ': HTTP ' + r.status; return; }
+                const d = await r.json();
+                const act = d.active ? '<span style="color:#ff6;font-weight:bold;">' + WX_LB.active + '</span>' : '<span style="color:#6f6;">' + WX_LB.none + '</span>';
+                el.innerHTML = '<b>&#9888; ' + WX_LB.title + ':</b><br>' +
+                    WX_LB.coords + ': ' + wxYes(d.coords_ready) +
+                    ' &nbsp;&middot;&nbsp; ' + WX_LB.fetch + ': ' + wxYes(d.fetch_ok) + (d.fetch_ok ? '' : ' (' + (d.fetch_error || '?') + ')') + (d.fetch_url ? '<br><span style="font-size:11px">' + d.fetch_url + '</span>' : '') + '<br>' +
+                    WX_LB.en + ' &#8212; ' + WX_LB.storm + ': ' + wxYes(d.storm_enabled) +
+                    ', ' + WX_LB.wind + ': ' + wxYes(d.wind_enabled) +
+                    ', ' + WX_LB.snow + ': ' + wxYes(d.snow_enabled) + '<br>' +
+                    WX_LB.det + ' &#8212; ' + WX_LB.storm + ': ' + wxYes(d.storm) +
+                    ', ' + WX_LB.wind + ': ' + wxYes(d.wind) +
+                    ', ' + WX_LB.snow + ': ' + wxYes(d.snow) +
+                    ' &nbsp; <b>' + WX_LB.al + ': ' + act + '</b>' +
+                    (d.gust_ms > 0 ? '<br>' + WX_LB.gust + ': ' + Number(d.gust_ms).toFixed(1) + ' m/s' : '') +
+                    (d.snow_cm > 0 ? ' &nbsp; ' + WX_LB.snow6 + ': ' + Number(d.snow_cm).toFixed(1) + ' cm' : '') +
+                    (d.weather_code > 0 ? ' &nbsp; WMO ' + d.weather_code : '');
+            } catch (e) { el.textContent = WX_LB.al + ': ERR'; }
+        }
+        loadWeatherAlertStatus();
+        setInterval(loadWeatherAlertStatus, 5000);
+
     </script>
-    <script src="satellite.js"></script>
+    <script src="satellite.js?v=1.2e28"></script>
     <div class="app-footer">
         Autor oprogramowania Tomasz SP9TNV na podstawie projektu Konrad Wiśniewski SP3KON.<br>
         Oprogramowanie zostało zmodyfikowane przez SP9TNV na podstawie projektu Konrad Wiśniewski SP3KON (z użyciem AI).<br>
-        Obecna wersja oprogramowania ESP32-HAM-CLOCK v1.2d z dnia 18.10.2026.<br>
+        Obecna wersja oprogramowania ESP32-HAM-CLOCK v1.2e z dnia 18.10.2026.<br>
         W razie pytań proszę o kontakt: SP9TNV@gmail.com
     </div>
     <div class="links-bottom-bar">

@@ -36,10 +36,12 @@ void normalizePolish(String &text);
 #endif
 
 // Wersja firmware
-#define FIRMWARE_VERSION "1.2d"
+#define FIRMWARE_VERSION "1.2e"
 
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WiFiClient.h>
+#include <ESPmDNS.h>  // fix70: urzadzenie pod esp-ham-clock.local
 #include <WebServer.h>
 #include <Preferences.h>
 #include <time.h>
@@ -50,6 +52,8 @@ void normalizePolish(String &text);
 #include <PubSubClient.h>
 #include <esp_rom_sys.h>
 #include <esp_system.h>
+#include <esp_core_dump.h>  // odczyt "core dump" po PANIC bez logu Serial (fix68)
+#include <esp_task_wdt.h>   // esp_task_wdt_reset() w dlugich petlach taskow tla (PropMapFetch)
 #include "esp32s3/rom/miniz.h"   // inflate gzip z ROM (SondeHub /telemetry nie respektuje identity)
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3
   #include <soc/rtc_cntl_reg.h>
@@ -80,6 +84,40 @@ extern "C" {
 }
 #include <esp_heap_caps.h>
 
+// ===== NetGuard: jedno polaczenie TLS naraz =====
+// Kazdy WiFiClientSecure alokuje ~40 KB w wewnetrznym DRAM (16 KB in + 16 KB out
+// + kontekst mbedTLS). Przy dwoch rownoleglych handshake'ach wolny heap (~70 KB)
+// konczy sie i mbedTLS zwraca -32512 (MBEDTLS_ERR_SSL_ALLOC_FAILED), przez co
+// padaja ISS TLE, mapa propagacji, POTA i QRZ. Guard serializuje TLS: funkcja,
+// ktora nie dostanie muteksu, po prostu konczy sie bez polaczenia i sprobuje
+// ponownie w nastepnym cyklu. Recursive, bo funkcje sie wzajemnie wolaja
+// (np. getApproximateGridFromCallsign -> ensureQrzSession).
+static SemaphoreHandle_t netTlsMux = nullptr;
+
+static inline bool netTlsAcquire(unsigned long waitMs) {
+  if (netTlsMux == nullptr) {
+    netTlsMux = xSemaphoreCreateRecursiveMutex();
+    if (netTlsMux == nullptr) return false;
+  }
+  return xSemaphoreTakeRecursive(netTlsMux, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+}
+
+static inline void netTlsRelease() {
+  if (netTlsMux != nullptr) xSemaphoreGiveRecursive(netTlsMux);
+}
+
+class NetGuard {
+ public:
+  explicit NetGuard(unsigned long waitMs = 0) : acquired_(netTlsAcquire(waitMs)) {}
+  ~NetGuard() { if (acquired_) netTlsRelease(); }
+  NetGuard(const NetGuard &) = delete;
+  NetGuard &operator=(const NetGuard &) = delete;
+  bool acquired() const { return acquired_; }
+
+ private:
+  bool acquired_;
+};
+
 static const char* tr(TrKey key);
 static void buildWeatherDetailHeaders(String headers[WEATHER_DETAIL_COLS]);
 static uint16_t readBmp16(fs::File &f);
@@ -88,11 +126,9 @@ String getAPRSSymbolShort(const APRSStation &station);
 void drawBootScreen();
 void tftBootPrintLine(const String &line);
 String formatDistanceOrCountry(const DXSpot &spot, size_t maxLen);
-void drawWelcomeScreenYellow();
-static void uiWelcomeText(int y, const char *txt, uint8_t font, uint16_t color);
-void drawSplashScreen();
 void drawHamClock();
 void drawHamClockClassic();
+void drawWelcomeScreenYellow();
 void drawHamClockIp();
 void drawDxCluster();
 void drawSunSpots();
@@ -101,12 +137,23 @@ void drawWeather();
 void drawWeatherForecast();
 void drawAprsIs();
 void drawAprsRadar();
-void drawAprsTnc2Monitor();
+
 void drawPotaCluster();
 void drawHamalertCluster();
+void drawWarunki();
+void drawGrayLine();
+void drawMoon();
+void updateWarunkiData();
+void updateGrayLineData();
+void updateMoonData();
+bool kpAlertActive = false;
+unsigned long kpAlertUntilMs = 0;
+static void drawKpToast();
 void drawMatrixClock();
 void drawStationScreen();
 void handleStationTouch(uint16_t x, uint16_t y);
+bool handlePropagationTouch(uint16_t x, uint16_t y);
+bool fetchPropagationMap();
 void stationStartKeyboard();
 void stationLookupStart();
 void stationDrawLoading();
@@ -117,6 +164,10 @@ extern String stationCallsign;
 extern bool stationKeyboardActive;
 extern bool stationLoading;
 extern bool stationResultPending;
+extern bool stationFound;
+extern String stationName;
+extern String stationQth;
+extern String stationGrid;
 
 // EKRAN "ESP32 HAM LOGGER" (16. ekran) - dziennik lacznosci (ADIF)
 void drawLoggerScreen();
@@ -126,8 +177,27 @@ static void loggerHandleKeyboardKey(uint16_t x, uint16_t y);
 static void drawLoggerForm();
 extern bool loggerKeyboardActive;
 
+// Indeksy pol formularza LOGGER (potrzebne tez wczesniej - sekcja BLE).
+enum {
+  LOG_F_CALL = 0, LOG_F_RSTS, LOG_F_RSTR, LOG_F_BAND,
+  LOG_F_FREQ, LOG_F_MODE, LOG_F_NAME, LOG_F_QTH
+};
+
 void drawHamburgerMenuButton3D(int x, int y);
+bool sendAprsMessage(const String &dstRaw, const String &message);
+void sendAprsReplyMessage(const String &dst, const String &reply);
+bool kissSendAprsMessage(const String &dstRaw, const String &message);
+// Popup odpowiedzi APRS (dotkniecie wiersza na liscie APRS-IS / alert APRS).
+void aprsReplyDrawPopup();
+void aprsReplyDrawKeyboard();
+void aprsReplyHandleTouch(uint16_t x, uint16_t y);
+static void aprsReplyOpenForCall(const String &call);
+static void aprsReplyOpenNewMessage();
+void ALERT_Screen(const APRSStation &station);
 void handleTouchCalibrationTouch(int16_t rawX, int16_t rawY, uint16_t x, uint16_t y, bool isNewTap);
+static void drawAprsAlertReplyButton();
+static bool isAprsAlertReplyButtonHit(uint16_t x, uint16_t y);
+static bool isAprsAlertHistoryButtonHit(uint16_t x, uint16_t y);
 static bool isAprsAlertCloseButtonHit(uint16_t x, uint16_t y);
 static void dismissAprsAlertScreen();
 static void dismissWeatherAlertScreen();
@@ -145,6 +215,13 @@ void openCallsignColorMenu();
 void drawClockColorMenu();
 void handleClockColorMenuTouch(uint16_t x, uint16_t y, bool isNewTap);
 void openClockColorMenu();
+// Prototypy pomocniczych funkcji koloru zegara (definicje nizej w pliku).
+static uint16_t scaleColor(uint16_t c, float f);
+static uint16_t clockEffectiveColor();
+static uint16_t clockTimeOfDayColor();
+static uint16_t clockRandomHourColor();
+static uint16_t clockBlendPalette(int fromIdx, int toIdx, float t);
+static void clockSetMode(uint8_t mode);
 uint16_t hsv565(int hue, int sat, int val);
 static void rgb565ToHsv(uint16_t c, int &h, int &sat, int &val);
 bool isPointInRect(uint16_t x, uint16_t y, int rx, int ry, int rw, int rh);
@@ -159,15 +236,20 @@ void alarmStartMelody(int index);
 void alarmStopMelody();
 void alarmStopBuzzer();
 void aprsBeepPlay();
+void aprsBeepPlayForStation(const APRSStation &station);
 void aprsBeepUpdate();
 void aprsBeepAbort();
+
 void alarmInitBuzzer();
+void weatherAlertUpdateBuzzer();
 void drawAlarmRingScreen();
 void dismissAlarmRingScreen();
 void alarmRingTimeoutCheck();
 void handleScreen1MenuTouch(uint16_t x, uint16_t y);
 void handleScreen2MenuTouch(uint16_t x, uint16_t y);
 void handleScreen6MenuTouch(uint16_t x, uint16_t y);
+static float normalizeAprsAlertDistanceKm(float km);
+static void applyAprsAlertDistanceKm(float km);
 void handleScreen5MenuTouch(uint16_t x, uint16_t y);
 void handleScreen7MenuTouch(uint16_t x, uint16_t y);
 void handleScreen8MenuTouch(uint16_t x, uint16_t y);
@@ -175,6 +257,7 @@ void handlePskMapTouch(uint16_t x, uint16_t y);
 void drawDxClusterFilterMenu();
 void drawPotaFilterMenu();
 void drawHamalertFilterMenu();
+void clearHamalertSpots();
 void drawAprsSortMenu();
 void drawWeatherMenu();
 void drawHamClockTimeMenu();
@@ -212,7 +295,10 @@ struct PskSpot {
 };
 
 const int PSK_MAX_SPOTS = 200;
-PskSpot pskSpots[PSK_MAX_SPOTS];
+// Tablice spotow/sond przeniesione do PSRAM (initBigBuffers): oszczedza
+// ~62 KB cennej DRAM (WiFi/TLS/web server) na ESP32-S3 bez wykraczania poza
+// okienko sterty wewnetrznej. Wskaznik indeksowany dokladnie jak tablica.
+PskSpot *pskSpots = nullptr;
 int pskSpotCount = 0;
 // Ile spotow jest juz narysowanych na mapie. Sluzy do przyrostowego
 // odswiezania (rysujemy tylko nowe), zeby nie przerysowywac chromu.
@@ -351,10 +437,10 @@ static char sondeHunterTypeChar(const SondeHunter &h) {
   if (strstr(h.software, "WebRX")) return 'W';
   return h.software[0] ? '?' : ' ';
 }
-static SondeHunter sondeHunters[SONDE_MAX_HUNTERS];
+static SondeHunter *sondeHunters = nullptr;
 static int sondeHunterCount = 0;
 
-static SondeSpot sondeSpots[SONDE_MAX_FETCH];
+static SondeSpot *sondeSpots = nullptr;
 static int sondeCount = 0;
 static bool sondeFetchedOnce = false;
 static bool sondeFetchError = false;
@@ -375,7 +461,7 @@ typedef struct {
   float lon[SONDE_HIST_MAX_POINTS];
 } SondeHistFlight;
 
-static SondeHistFlight sondeHist[SONDE_HIST_MAX_SONDES];
+static SondeHistFlight *sondeHist = nullptr;
 
 // Alokator ArduinoJson kierujacy pamiec do PSRAM (duze odpowiedzi SondeHub).
 struct SondeHubPsramAllocator {
@@ -570,6 +656,7 @@ void setupPskMqtt();
 void loopPskMqtt();
 void pskMqttCallback(char* topic, byte* payload, unsigned int length);
 void reconnectPskMqtt();
+static void pskMqttEnsureBuffer();
 void processPskMqttBuffer();
 void copyPskMqttToDisplay();
 void resetPskMapSpots();
@@ -620,25 +707,32 @@ void handleScreenSaverMenuTouch(uint16_t x, uint16_t y);
 
 // Forward declarations for Screen Sleep functions
 void drawScreenSleepMenu();
+void drawSleepClock();
 void handleScreenSleepMenuTouch(uint16_t x, uint16_t y);
 void enterScreenSleep();
 void wakeUpFromSleep();
-void applyEffectiveBacklight();
-void setBacklightPercentRaw(int percent);
+
+// Forward declarations for Battery calibration menu
+void drawBatteryCalMenu();
+void handleBatteryCalMenuTouch(uint16_t x, uint16_t y, bool isNewTap);
 bool tftIsNightTime();
 void applyPanelBrightnessBoost();
 void initTFTGamma();
 
 void savePreferences();
 float readBatteryVoltage();
+float readBatteryVoltageRaw();
 void locatorToLatLon(String locator, double &lat, double &lon);
 String latLonToLocator(double lat, double lon, int precision = 6);
 void gpsApplyConfig();
 void gpsUpdate();
+void gpsTask(void *pvParameters);
 static void gpsApplyTime();
 void gpsApplyPosition();
 void gpsSnapshotManualPosition();
 bool gpsModuleDetected();
+// Mostek WWW -> LOGGER (dawne /api/ble). Patrz definicja nizej.
+void handleBleLine(const String &l);
 bool fetchAirPollutionData(double lat, double lon);
 static bool drawBmpFromFS(const String &filename, int16_t x, int16_t y);
 static bool drawBmp16FromFS(const String &filename, int16_t x, int16_t y);
@@ -650,10 +744,18 @@ static String getAprsTxCallsignWithSsid();
 static String getAprsBaseCallsign();
 void sendAPRSFilter();
 bool parseAPRSFrame(String line, APRSStation &station);
-void addAPRSStation(APRSStation station);
+void addAPRSStation(const APRSStation &station);
+static void aprsStationCopy(APRSStation &dst, const APRSStation &src);
+void aprsHistoryAdd(bool rx, const String &callsign, const String &text);
+void aprsHistorySaveToNvs();
+void aprsHistoryLoadFromNvs();
+void aprsHistoryAutoSaveIfNeeded();
+void drawAprsHistoryScreen();
+void handleAprsHistoryTouch(uint16_t x, uint16_t y, bool isNewTap);
 void fetchIssData();
 void getIssCountryFromCoords(double lat, double lng);
 String lookupIssCountryFromCoords(double lat, double lng);
+String lookupIssCountryNominatimFallback(double lat, double lng);
 bool fetchIssTLE();
 void calculateIssTrajectorySGP4();
 void updateIssNextPassEstimate();
@@ -679,7 +781,10 @@ enum ScreenType : uint8_t {
   SCREEN_ISS_PASS_TRACKING = 14,
   SCREEN_STATION = 15,
   SCREEN_HAM_LOGGER = 16,
-  SCREEN_RADIOSONDE = 17
+  SCREEN_RADIOSONDE = 17,
+  SCREEN_WARUNKI = 18,
+  SCREEN_GRAYLINE = 19,
+  SCREEN_MOON = 20
 };
 
 #define LOG_VERBOSE false
@@ -703,6 +808,12 @@ enum ScreenType : uint8_t {
 #include "poland_mask.h"
 #include "radiosonde_icons.h"
 
+// Maska granic panstw Europy 480x216 (1 bit/px, MSB first) dla mapy VHF/UHF
+// (tropocast). Ta sama georeferencja co land basemap: lon -23.5..62.5,
+// lat-merkator 0.278936017..0.386436017. Generowana offline z Natural Earth
+// 10m admin_0_countries (tools/gen_borders.py). Wbudowana w firmware.
+#include "country_borders.h"
+
 // Ikony ekranu APRS w stylu nowoczesnym (24 symbole, 64x64 RGB565). Wbudowane
 // w firmware (nie w LittleFS), zeby nie zabierac miejsca na uploady z WWW.
 // Generator: .mock/gen_modern_icons.py. Tlo = kolor karty (0x0884).
@@ -713,6 +824,8 @@ enum ScreenType : uint8_t {
 
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
+// FreeFonty (FreeSansBold18pt7b/FreeSansBold12pt7b) sa ladowane przez TFT_eSPI.h
+// po #define LOAD_GFXFF w tft_setup.h (User_Setups/User_Custom_Fonts.h).
 
 class HamClockTFT : public TFT_eSPI {
 public:
@@ -977,6 +1090,9 @@ static const int UI_FOOTER_Y = 300;
 #define BACKLIGHT_PWM_FREQ 5000
 #define BACKLIGHT_PWM_RES_BITS 8
 #define MIN_BACKLIGHT_PERCENT 10
+// Delikatne podswietlenie w trybie uspienia ekranu - zegar na srodku
+// pozostaje widoczny, ale nie razi w nocy (zamiast pelnego wygaszenia PWM).
+#define SCREEN_SLEEP_BACKLIGHT_PERCENT 3
 #define TFT_BACKLIGHT 100
 int backlightPercent = TFT_BACKLIGHT;
 int backlightPwmPercent = 100;  // aktualnie wyjściowy PWM podświetlenia (boot = 100%)
@@ -1029,6 +1145,18 @@ bool touchInvertX = TOUCH_INVERT_X;
 bool touchInvertY = TOUCH_INVERT_Y;
 uint8_t touchRotation = 1;
 uint8_t tftRotation = 1;
+// fix51: diagnostyka dotyku (uruchamiana z WWW).
+bool touchTestActive = false;
+static void drawTouchTestLayout();
+static void handleTouchTest(int16_t rawX, int16_t rawY, uint16_t sx, uint16_t sy, bool isNewTap, uint32_t holdMs);
+// fix53: auto-kalibracja dotyku - 4 celowniki w rogach, zapis parametrow do NVS.
+struct CalSample { int16_t rx; int16_t ry; };
+bool touchAutoCalActive = false;
+static int autocalStep = 0;
+static CalSample autocalSamples[4];
+static void drawAutoCalLayout();
+static void handleAutoCalTouch(int16_t rawX, int16_t rawY, bool isNewTap);
+static void applyAutoCalibration();
 #ifdef TFT_INVERSION_ON
 bool tftInvertColors = true;
 #else
@@ -1055,10 +1183,16 @@ int bootLogY = 2;
 const int BOOT_LOG_LINE_HEIGHT = 10;
 bool bootSequenceActive = true;
 bool littleFsReady = false;
-bool splashPathLoaded = false;
+// ---- Tapeta ekranu glownego ----
+// Wlasny obraz (BMP/PNG/JPG) wgrywany z panelu WWW pod /wall.{bmp,png,jpg,jpeg}.
+// Rysowany jako tlo zegara zamiast czarnego fillRect. Pusta sciezka = brak tapety.
+bool wallpaperEnabled = true;      // probuj wczytac tapete gdy plik istnieje
+String wallpaperPath = "";         // ostatnia znaleziona sciezka /wall.*
+const char *NVS_KEY_WALLPAPER_ENABLED = "wall_en";
+const char *NVS_KEY_WALLPAPER_PATH = "wall_path";
 
 // ========== SYSTEM MENU I NAWIGACJI ==========
-const int SCREEN_PAGE_COUNT = 16;
+const int SCREEN_PAGE_COUNT = 19;
 const ScreenType DEFAULT_SCREEN_ORDER[SCREEN_PAGE_COUNT] = {
   SCREEN_HAM_CLOCK,
   SCREEN_DX_CLUSTER,
@@ -1075,7 +1209,10 @@ const ScreenType DEFAULT_SCREEN_ORDER[SCREEN_PAGE_COUNT] = {
   SCREEN_SYSTEM_INFO,
   SCREEN_STATION,
   SCREEN_ISS_PASS_TRACKING,
-  SCREEN_HAM_LOGGER
+  SCREEN_HAM_LOGGER,
+  SCREEN_WARUNKI,
+  SCREEN_GRAYLINE,
+  SCREEN_MOON
 };
 
 ScreenType screenOrder[SCREEN_PAGE_COUNT] = {
@@ -1094,7 +1231,10 @@ ScreenType screenOrder[SCREEN_PAGE_COUNT] = {
   SCREEN_SYSTEM_INFO,
   SCREEN_STATION,
   SCREEN_ISS_PASS_TRACKING,
-  SCREEN_HAM_LOGGER
+  SCREEN_HAM_LOGGER,
+  SCREEN_WARUNKI,
+  SCREEN_GRAYLINE,
+  SCREEN_MOON
 };
 ScreenType currentScreen = SCREEN_OFF;  // Ustawiany po wczytaniu preferencji
 bool inMenu = false;    // Czy jesteĹ›my w menu wewnÄ™trznym strony
@@ -1117,6 +1257,11 @@ bool screenSaverActive = false;                   // Czy wygaszacz aktualnie dzi
 ScreenType screenSaverPrevScreen = SCREEN_OFF;    // Poprzedni ekran przed wygaszaczem
 bool screenSaverMenuActive = false;               // Czy jesteĹ›my w menu wygaszacza
 unsigned long lastScreen1UpdateMs = 0;
+// Maly zegar HH:MM w naglowku (przy ikonie GPS): po zmianie minuty loop()
+// wymusza przerysowanie naglowka (screen1HeaderNeedsRedraw), zeby godzina
+// sie odswiezala - wczesniej naglowek byl rysowany tylko raz na wejsciu.
+static unsigned long lastScreen1HeaderMinuteCheckMs = 0;
+static uint8_t lastScreen1HeaderMinute = 0xFF;
 // Pulsowanie naglowka zegara: RSSI ustala sie dopiero po polaczeniu, a naglowek
 // rysuje sie raz (flaga screen1HeaderNeedsRedraw) - bez tego paski WiFi zostawaly
 // z wartoscia z momentu rysowania (czesto 0 belek przy dobrym sygnale).
@@ -1153,6 +1298,7 @@ float qrzPopupDistance = 0.0;
 double qrzPopupLat = 0.0;
 double qrzPopupLon = 0.0;
 bool qrzPopupHasLatLon = false;
+String qrzPopupSource = "";
 unsigned long qrzPopupFetchedAt = 0;
 unsigned long lastScreen3UpdateMs = 0;
 unsigned long lastScreen4UpdateMs = 0;
@@ -1256,6 +1402,43 @@ uint8_t screen1TimeMode = SCREEN1_TIME_UTC;
 uint8_t screen1ClockStyle = 0;
 static bool uiStyleClassic() { return screen1ClockStyle == 1; }
 
+// Wspólne strzałki nawigacji ekranów (< >) - identyczne na każdym ekranie:
+// ten sam rozmiar, pozycja i kolor (klasyczny = pomarańczowy, nowoczesny = akcent).
+static void drawNavArrows(uint16_t color) {
+  const int arrowY = 309;
+  const int arrowSize = 10;
+  tft.fillTriangle(14, arrowY, 14 + arrowSize, arrowY - arrowSize, 14 + arrowSize, arrowY + arrowSize, color);
+  tft.fillTriangle(466, arrowY, 466 - arrowSize, arrowY - arrowSize, 466 - arrowSize, arrowY + arrowSize, color);
+}
+
+// Wariant do sprite'a (ekran radaru jest pełnoekranowy - nie używa uiFooter()).
+static void drawNavArrowsSprite(TFT_eSprite &sp, uint16_t color) {
+  const int arrowY = 309;
+  const int arrowSize = 10;
+  sp.fillTriangle(14, arrowY, 14 + arrowSize, arrowY - arrowSize, 14 + arrowSize, arrowY + arrowSize, color);
+  sp.fillTriangle(466, arrowY, 466 - arrowSize, arrowY - arrowSize, 466 - arrowSize, arrowY + arrowSize, color);
+}
+
+// Przezroczyste (konturowe) strzałki - sam obrys, mapa/tło pod spodem widoczne.
+static void drawNavArrowsOutline(uint16_t color) {
+  const int arrowY = 309;
+  const int arrowSize = 10;
+  tft.drawTriangle(14, arrowY, 14 + arrowSize, arrowY - arrowSize, 14 + arrowSize, arrowY + arrowSize, color);
+  tft.drawTriangle(466, arrowY, 466 - arrowSize, arrowY - arrowSize, 466 - arrowSize, arrowY + arrowSize, color);
+}
+
+// Konturowa wersja do sprite'a (pełnoekranowe klatki jak ISS Tracker).
+static void drawNavArrowsSpriteOutline(TFT_eSprite &sp, uint16_t color) {
+  const int arrowY = 309;
+  const int arrowSize = 10;
+  sp.drawTriangle(14, arrowY, 14 + arrowSize, arrowY - arrowSize, 14 + arrowSize, arrowY + arrowSize, color);
+  sp.drawTriangle(466, arrowY, 466 - arrowSize, arrowY - arrowSize, 466 - arrowSize, arrowY + arrowSize, color);
+}
+
+static uint16_t navArrowColor() {
+  return uiStyleClassic() ? menuThemeColor : UI_COL_ACCENT;
+}
+
 enum TftLang : uint8_t {
   TFT_LANG_PL = 0,
   TFT_LANG_EN = 1,
@@ -1282,15 +1465,6 @@ uint8_t dxTableSizeMode = DX_TABLE_SIZE_NORMAL;
 #define ROBOTO_FONT20_FILE "/fonts/Inter-Regular20.vlw"
 #define ROBOTO_FONT24_NAME "/fonts/Inter-Regular24"
 #define ROBOTO_FONT24_FILE "/fonts/Inter-Regular24.vlw"
-
-// Wiekszy font z polskimi znakami dla ekranu powitalnego (VLW, DejaVu Sans 21 pt).
-#define WELCOME_FONT_NAME "/fonts/Welcome-Regular21"
-#define WELCOME_FONT_FILE "/fonts/Welcome-Regular21.vlw"
-
-// Godlo PZK (Polski Zwiazek Krotkofalowcow) na ekranie powitalnym - romb 46x96.
-#define PZK_LOGO_FILE "/pzk-logo.bmp"
-#define PZK_LOGO_W 46
-#define PZK_LOGO_H 96
 
 enum TrKey : uint8_t {
   TR_TIME_SHORT = 0,
@@ -1329,6 +1503,14 @@ enum TrKey : uint8_t {
   TR_WX_STORM,
   TR_WX_WIND,
   TR_WX_IN_6H,
+  TR_CLOCK_MODE,
+  TR_CLOCK_MODE_FIXED,
+  TR_CLOCK_MODE_MIX,
+  TR_CLOCK_MODE_RAINBOW,
+  TR_CLOCK_MODE_TIME_OF_DAY,
+  TR_CLOCK_MODE_RANDOM,
+  TR_CLOCK_MODE_BREATH,
+  TR_WX_SNOW,
   TR_KEY_COUNT
 };
 
@@ -1369,6 +1551,14 @@ static const char* TR_PL[TR_KEY_COUNT] = {
   "BURZA",
   "SILNY WIATR",
   "w ciagu 6h",
+  "TRYB ZEGARA",
+  "STALY",
+  "MIX",
+  "TECZA",
+  "PORA DNIA",
+  "LOSOWY",
+  "ODDYCHANIE",
+  "OPADY SNIEGU",
 };
 
 static const char* TR_EN[TR_KEY_COUNT] = {
@@ -1408,6 +1598,14 @@ static const char* TR_EN[TR_KEY_COUNT] = {
   "STORM",
   "STRONG WIND",
   "within 6h",
+  "CLOCK MODE",
+  "FIXED",
+  "MIX",
+  "RAINBOW",
+  "DAY/NIGHT",
+  "RANDOM",
+  "BREATH",
+  "SNOWFALL",
 };
 
 static const char* TR_DE[TR_KEY_COUNT] = {
@@ -1447,6 +1645,14 @@ static const char* TR_DE[TR_KEY_COUNT] = {
   "GEWITTER",
   "STARKER WIND",
   "in 6 Std",
+  "UHRMODUS",
+  "FEST",
+  "MIX",
+  "REGEBOGEN",
+  "TAG/NACHT",
+  "ZUFALL",
+  "ATMUNG",
+  "SCHNEEFALL",
 };
 
 static const char* TR_FR[TR_KEY_COUNT] = {
@@ -1486,6 +1692,14 @@ static const char* TR_FR[TR_KEY_COUNT] = {
   "ORAGE",
   "VENT FORT",
   "dans 6h",
+  "MODE HORLOGE",
+  "FIXE",
+  "MIX",
+  "ARC-EN-CIEL",
+  "JOUR/NUIT",
+  "ALEATOIRE",
+  "RESPIRATION",
+  "NEIGE",
 };
 
 static const char* TR_ES[TR_KEY_COUNT] = {
@@ -1525,6 +1739,14 @@ static const char* TR_ES[TR_KEY_COUNT] = {
   "TORMENTA",
   "VIENTO FUERTE",
   "en 6h",
+  "MODO RELOJ",
+  "FIJO",
+  "MIX",
+  "ARCOIRIS",
+  "DIA/NOCHE",
+  "ALEATORIO",
+  "RESPIRACION",
+  "NIEVE",
 };
 
 static const char* TR_RU[TR_KEY_COUNT] = {
@@ -1564,6 +1786,14 @@ static const char* TR_RU[TR_KEY_COUNT] = {
   "GROZA",
   "SILNYY VETER",
   "v techenie 6ch",
+  "REZHIM CHASOV",
+  "FIXIROV.",
+  "MIX",
+  "RADUGA",
+  "DEN/NOCK",
+  "SLUCHAYN.",
+  "DYKHANIE",
+  "SNEGOPAD",
 };
 
 // Zwraca tekst UI w biezacym jezyku (PL/EN/DE/FR/ES/RU). Napisy sa ASCII-only:
@@ -1675,29 +1905,29 @@ static uint16_t getAprsCallsignColorForEnlarged(const APRSStation &station) {
 }
 #endif
 
-// Funkcja zamieniajÄ…ca polskie znaki na ASCII (dla wyĹ›wietlacza TFT)
+// Funkcja zamieniająca polskie znaki na ASCII (dla wyświetlacza TFT)
 String toAsciiPolish(const String& input) {
   String output = input;
-  // MaĹ‚e litery
-  output.replace("Ä…", "a");
-  output.replace("Ä‡", "c");
-  output.replace("Ä™", "e");
-  output.replace("Ĺ‚", "l");
-  output.replace("Ĺ„", "n");
-  output.replace("Ăł", "o");
-  output.replace("Ĺ›", "s");
-  output.replace("Ĺş", "z");
-  output.replace("ĹĽ", "z");
-  // DuĹĽe litery
-  output.replace("Ä„", "A");
-  output.replace("Ä†", "C");
-  output.replace("Ä", "E");
-  output.replace("Ĺ", "L");
-  output.replace("Ĺ", "N");
-  output.replace("Ă“", "O");
-  output.replace("Ĺš", "S");
-  output.replace("Ĺą", "Z");
-  output.replace("Ĺ»", "Z");
+  // Małe litery
+  output.replace("ą", "a");
+  output.replace("ć", "c");
+  output.replace("ę", "e");
+  output.replace("ł", "l");
+  output.replace("ń", "n");
+  output.replace("ó", "o");
+  output.replace("ś", "s");
+  output.replace("ź", "z");
+  output.replace("ż", "z");
+  // Duże litery
+  output.replace("Ą", "A");
+  output.replace("Ć", "C");
+  output.replace("Ę", "E");
+  output.replace("Ł", "L");
+  output.replace("Ń", "N");
+  output.replace("Ó", "O");
+  output.replace("Ś", "S");
+  output.replace("Ź", "Z");
+  output.replace("Ż", "Z");
   return output;
 }
 
@@ -1747,7 +1977,12 @@ Screen6ViewMode screen6ViewMode = APRS_VIEW_LIST;
 bool screen6MenuBeaconingTemp = true;
 bool screen6MenuAprsAlertTemp = true;
 bool screen6MenuRangeAlertTemp = true;
+bool screen6MenuBuzzerAlertTemp = true;
+bool screen6MenuBuzzerNocTemp = false;   // "Buzzer NOC" - cichy 1-pik sygnal alertow APRS
 bool screen6MenuLedAlertTemp = true;
+bool screen6MenuWxAlertTemp = false;
+int screen6MenuAprsVolTemp = 0; // suwak glosnosci beepow APRS (niewykorzystywany do otwarcia)
+float screen6MenuAlertDistanceKmTemp = 1.0f; // DEFAULT_APRS_ALERT_DISTANCE_KM (definiowana nizej)
 
 const int SCREEN6_VIEW_BTN_ICON_X = 294;
 const int SCREEN6_VIEW_BTN_ICON_Y = 7;
@@ -1780,6 +2015,14 @@ unsigned long brightnessMenuOpenedMs = 0;
 unsigned long brightnessMenuTouchStartMs = 0;
 bool brightnessMenuLongPressHandled = false;
 
+// Menu kalibracji baterii (B2). Dostepne z menu jasnosci. Pozwala na zywo
+// korygowac offset i mnoznik pomiaru napiecia, bez podawania 'rzeczywistego V'
+// (to jest na WWW w /api/cal_batt).
+bool batteryCalMenuActive = false;
+float batteryCalTempOffset = 0.0f;   // robocza kopia batteryVoltOffset
+float batteryCalTempDiv = 1.0f;      // robocza kopia batteryDividerCal
+unsigned long batteryCalMenuOpenedMs = 0;
+
 bool touchCalActive = false;
 uint8_t touchCalStep = 0;
 int16_t touchCalRawX1 = 0;
@@ -1794,6 +2037,15 @@ int touchCalNewXMin = TOUCH_X_MIN;
 int touchCalNewXMax = TOUCH_X_MAX;
 int touchCalNewYMin = TOUCH_Y_MIN;
 int touchCalNewYMax = TOUCH_Y_MAX;
+// Uśrednianie próbek w kalibracji dotyku: zamiast pojedynczego (niestabilnego)
+// odczytu zbieramy CAL_TAP_SAMPLES kolejnych próbek z przytrzymanego palca,
+// co eliminuje szum i "ślizg startowy" — inaczej kalibracja zapisuje zaniżone
+// zakresy surowe i dotyk jest nieprecyzyjny (np. trudno trafić małe kafelki
+// pasm/regionów na ekranie propagacji).
+int touchCalSampleCount = 0;
+int32_t touchCalSampleSumX = 0;
+int32_t touchCalSampleSumY = 0;
+bool touchCalTapLocked = false;
 
 // ========== KONFIGURACJA ==========
 #define AP_SSID "ESP32-HAM-CLOCK"
@@ -1816,6 +2068,77 @@ int touchCalNewYMax = TOUCH_Y_MAX;
 #define PROPAGATION_URL "https://www.hamqsl.com/solarxml.php"
 const unsigned long PROPAGATION_FETCH_INTERVAL_MS = 60UL * 60UL * 1000UL; // 60 min
 const unsigned long PROPAGATION_FETCH_RETRY_MS = 5UL * 60UL * 1000UL;      // 5 min retry on error
+
+// Mapa propagacji HF z propagation.dr2w.de (live, na podstawie aktualnej godziny UTC).
+// URL: https://img.propagation.dr2w.de/<region>/<pasmo>/dr2w_<pasmo>_<HH>_UTC.png
+#define PROP_MAP_URL_BASE "https://img.propagation.dr2w.de/"
+#define PROP_MAP_BANDS_COUNT 8
+static const char* const PROP_MAP_BANDS[PROP_MAP_BANDS_COUNT] = {"80M","40M","30M","20M","17M","15M","12M","10M"};
+#define PROP_MAP_REGIONS_COUNT 6
+static const char* const PROP_MAP_REGIONS[PROP_MAP_REGIONS_COUNT] = {"europe","n-america","africa","s-america","asia","australia"};
+static const char* const PROP_MAP_REGIONS_LBL[PROP_MAP_REGIONS_COUNT] = {"EU","NA","AF","SA","AS","OC"};
+static const char* const PROP_MAP_REGIONS_FULL[PROP_MAP_REGIONS_COUNT] = {"EUROPE","N. AMERICA","AFRICA","S. AMERICA","ASIA","OCEANIA"};
+// Cooldown po nieudanym pobraniu mapy - bez tego UI restartuje fetch natychmiast
+// po kazdym bledzie (drawSunSpots -> drawScreen -> drawSunSpots) i ekran migocze
+// miedzy "LADOWANIE..." a bledem w petli (kolejne timeouty HTTP co kilka sekund).
+#define PROP_MAP_RETRY_MS 60000UL
+
+// Minimalny odstęp miedzy UDANYMI pobraniami mapy (debounce w propMapFetchBgTask).
+// Zwalcza patologie "refetch tej samej mapy w kolko": po sukcesie kazde zadanie
+// z tasku UI, ktore przychodzi szybciej niz to okno, jest pomijane (chyba ze
+// uzytkownik recznie zmienil pasmo/region/tryb - wtedy propMapLastOkAtMs=0).
+#define PROP_MAP_MIN_REFETCH_MS 30000UL
+
+// Wybiera domyslny region mapy propagacji na podstawie lokatora (>=4 znaki).
+// Zwraca indeks do PROP_MAP_REGIONS[]. Priorytet pokrycia dr2w.de:
+// EU > NA > AF > SA > AS > OC. Gdy lokator nieznany -> europe (0).
+int propRegionForLocator(const String &locator) {
+  if (locator.length() < 4) return 0;
+  double lat = 0, lon = 0;
+  locatorToLatLon(locator, lat, lon);
+  if (lat > 20 && lat <= 85 && lon >= -45 && lon <= 70) return 0;   // europa (calc.: -30..60, rozszerzony o Turcje/rosje)
+  if (lat > 5 && lat <= 80 && lon >= -175 && lon <= -35) return 1;  // n. america
+  if (lat > -40 && lat <= 40 && lon >= -25 && lon <= 60) return 2;   // afryka
+  if (lat > -60 && lat <= 15 && lon >= -95 && lon <= -30) return 3;  // s. america
+  if (lat > 0 && lat <= 80 && lon >= 40 && lon <= 185) return 4;     // azja (rosja/indie/chiny/japonia)
+  if (lat > -55 && lat <= 12 && lon >= 105 && lon <= 190) return 5;  // oceania/australia
+  return 0;
+}
+// Obszar rysowania mapy na ekranie (prawie caly ekran, bez paskow na dole).
+#define PROP_MAP_TOP 34
+#define PROP_MAP_BOTTOM 250
+#define PROP_MAP_W 480
+#define PROP_MAP_H (PROP_MAP_BOTTOM - PROP_MAP_TOP)
+
+// ===== Mapa propagacji VHF/UHF - tropocast.eu =====
+// Overlay PNG 3200x2605 pokrywa lon -23.5..62.5, lat 29.5..70.5 w rzucie
+// web-mercator. Georeferencja pochodzi z tropocast.eu (Leaflet imageOverlay:
+// [[29.5,-23.5],[70.5,62.5]]), nie z metadanych "projection" (te opisuja inny
+// render). Podklad ladow /land_eu.bmp (480x216) pokrywa ten sam obszar w tym
+// samym rzucie, wiec oba rastry leza dokladnie na sobie.
+//
+// Na ekranie pokazujemy pas Europa (lat 62..37.8N), bo cala szerokosc globu
+// (dyn ~0.1075 = ~135 st. mercatora) przy 480 px byla by nieczytelna.
+#define TROPO_URL "http://tropocast.eu/api/v1/tropo/overlays/%d.png"
+#define TROPO_QUERY "?model=full&area=europe&source=icon-eu&rv=clean-web-mercator-v7-world-4k&pv=legacy"
+#define TROPO_LAND_FILE "/land_eu.bmp"
+#define TROPO_BANDS_COUNT 2
+static const char* const TROPO_BANDS[TROPO_BANDS_COUNT] = {"2m", "70cm"};
+
+// Znormalizowane Y (web-mercator, 0 = biegun N, 1 = biegun S).
+//   TROPO_SRC_Y0/Y1 - krawedzie overlayu (lat 70.5 / 29.5),
+//   TROPO_MAP_Y0/Y1 - wyswietlany pas mapy (lat 62.0 / 37.8),
+//   szerokosc pasa dobrana tak, by piksele byly kwadratowe przy 480x216.
+static const double TROPO_SRC_Y0 = 0.219689732;
+static const double TROPO_SRC_Y1 = 0.414174956;
+static const double TROPO_MAP_Y0 = 0.278936017;
+static const double TROPO_MAP_Y1 = 0.386436017;
+
+// Wiersze overlayu odpowiadajace wyswietlanemu pasowi (liczone raz na obrazek).
+static float propTropoSrcRowTop = 0.0f;
+static float propTropoSrcRowH = 1.0f;
+static int32_t propTropoLastDstIdx = -1;
+
 const unsigned long WEATHER_FETCH_INTERVAL_MS = 10UL * 60UL * 1000UL;      // 10 min
 const unsigned long WEATHER_FETCH_RETRY_MS = 2UL * 60UL * 1000UL;          // 2 min retry on error
 const unsigned long QRZ_LOOKUP_INTERVAL_DEFAULT_MS = 6000;                 // byĹ‚o 3s - zbyt agresywne w poĹ‚Ä…czeniu z resztÄ… ruchu sieciowego na urzÄ…dzeniu
@@ -1860,6 +2183,23 @@ struct APRSStation {
   float distance;     // OdlegĹ‚oĹ›Ä‡ w km (Haversine)
   bool hasLatLon;     // Czy pozycja jest znana
 };
+
+// GLEBOKA kopia stacji APRS (String przez operator=). NIE wolno kopiowac
+// APRSStation przez "=" - String w Arduino nie jest trivially copyable; bitowa
+// kopia pol (wskaznik/dlugosc) wspoldzieli bufor i doprowadzi do podwojnego
+// free() oraz paniki String::copy / StoreProhibited (resety ESP).
+static void aprsStationCopy(APRSStation &dst, const APRSStation &src) {
+  dst.time = src.time;
+  dst.callsign = src.callsign;
+  dst.symbol = src.symbol;
+  dst.symbolTable = src.symbolTable;
+  dst.lat = src.lat;
+  dst.lon = src.lon;
+  dst.comment = src.comment;
+  dst.freqMHz = src.freqMHz;
+  dst.distance = src.distance;
+  dst.hasLatLon = src.hasLatLon;
+}
 
 struct AprsWxDecoded {
   bool hasAny = false;
@@ -1911,6 +2251,81 @@ PropagationData propagationData;
 unsigned long lastPropagationFetchMs = 0;
 bool lastPropagationFetchOk = true;
 
+// Stan mapy propagacji (wbudowany w ekran PROPAGACJA, SCREEN_SUN_SPOTS).
+uint16_t *propMapBuf = nullptr;          // bufor RGB565 w PSRAM (480 x 216) - AKTYWNY alias
+// Osobne bufory dla trybu HF i VHF/UHF + cache stanu: przejscie HF<->VHF
+// nie odtwarza od nowa ~30 s dekodowania overlayu 4K (tropocast 3200x2605 ->
+// "dlugie wczytywanie VHF"). propMapBuf wskazuje zawsze bufor wybranego trybu.
+uint16_t *propMapBufHf = nullptr;        // wlasciciel bufora trybu HF (mode 0)
+uint16_t *propMapBufVhf = nullptr;       // wlasciciel bufora trybu VHF/UHF (mode 1)
+static volatile bool propMapReadyHf = false;
+static volatile int  propMapHourHf  = -1;
+static volatile int  propMapRegionHf = -1;
+static volatile bool propMapReadyVhf = false;
+static volatile int  propMapHourVhf  = -1;
+// Poniższe są volatile, bo zapisuje je task tła, a czyta/zmienia UI_Task
+// (różne rdzenie) - bez volatile kompilator mógłby przetrzymywać starą wartość
+// w rejestrze i UI widziałby "mapa niegotowa" jeszcze długo po zakończeniu
+// pobierania (pętla refetchy tego samego PNG).
+volatile bool     propMapReady = false;           // czy mapa jest załadowana i może być rysowana
+volatile bool     propMapFetching = false;        // trwa pobieranie mapy
+char     propMapLastError[48] = "";      // tekst błędu (zapis z tasku tła - char[])
+int      propBandIndex = 1;              // domyślnie 40M
+int      propRegionIndex = 0;            // domyślnie europe
+bool     propRegionManualSelect = false; // true po recznym wyborze regionu dotykiem
+volatile int      propMapUtcHour = -1;            // dla jakiej godziny UTC pobrano mapę (-1 = brak)
+volatile int      propMapRegionUsed = -1;         // region, dla ktorego pobrano mapa (-1 = brak)
+// Tryb mapy, ktory FAKTYCZNIE siedzi teraz w propMapBuf. Osobno od propMapMode
+// (trybu WYBRANEGO), zeby po zmianie trybu nie pokazywac starej mapy drugiego
+// trybu, gdy pobieranie nowej jeszcze sie nie zakonczylo/albo sie nie udalo.
+// -1 = brak pomyslnej mapy w buforze, 0 = HF, 1 = VHF/UHF.
+volatile int      propMapModeLoaded = -1;
+
+// Tryb mapy na ekranie PROPAGACJA: 0 = HF (dr2w.de), 1 = VHF/UHF (tropocast.eu).
+// VHF/UHF dotyczy tylko pasm 2m/70cm i zawsze pokazuje Europe (bez wyboru regionu).
+int      propMapMode = 0;                // 0=HF, 1=VHF/UHF
+int      propVhfBandIdx = 0;             // indeks pasma VHF/UHF (0=2m, 1=70cm)
+bool     propVhfBandManualSelect = false;
+
+// Bufor przejsciowy na skompresowany PNG mapy (PSRAM). Pobieramy CALY plik do
+// PSRAM pod ochrona NetGuard (krotki czas TLS), po czym pngle dekoduje ZE
+// ZBUFORA - bez trzymania NetGuard w CPU-bound petli (GPS/ISS/APRS nie czekaja
+// 20-35 s). 4K overlay to ~193-245 kB; 512 kB bufora wystarcza na staz.
+static uint8_t *propPngStaging = nullptr;
+static const size_t PROP_PNG_STAGING_CAP = 1024u * 1024u;  // 1 MB zapasu
+
+// Fetch mapy w osobnym tasku (nie blokuje UI_Task; dane pobierane przez WiFi).
+static TaskHandle_t propMapFetchTaskHandle = nullptr;
+static UBaseType_t propMapFetchPrio = 1;
+static volatile unsigned long propIdleSlotMs = 0;
+static volatile bool propMapFetchReq = false;    // UI prosi o pobranie mapy
+static volatile bool propMapFetchBusy = false;   // task tła jest w trakcie
+static volatile bool propMapFetchDone = false;   // task zakończył (fetchPropagationMap już ustawił stany)
+static volatile unsigned long propMapLastFailAtMs = 0;  // cooldown po błędzie pobrania (PROP_MAP_RETRY_MS)
+static volatile unsigned long propMapLastOkAtMs = 0;    // koniec ostatniego UDANEGO pobrania (debounce auto-refetcha)
+static SemaphoreHandle_t propMapMux = nullptr;   // ochrona propMapBuf przy rysowaniu/dekodowaniu
+
+static int propUtcHour() {
+  time_t now = time(nullptr);
+  if (now < 100000) return -1;
+  struct tm utcTm;
+  gmtime_r(&now, &utcTm);
+  return utcTm.tm_hour;
+}
+
+// Klucz godziny, dla ktorej cache'owana jest mapa propagacji. W trybie VHF/UHF
+// (propMapMode == 1) tropocast udostepnia klatki co 3 h (3..24, "0" nie istnieje),
+// wiec mapa jest wazna dla CALEGO 3-godzinnego okna. propMapUtcHour trzyma ten
+// wlasnie klucz - porownywanie go z surowa godzina UTC (0..23) dawalo
+// "hourChanged" co sekunde i pobieranie 3200x2605 PNG w petli (26 s CPU,
+// -32512 i glodzenie GPS/ISS).
+static int propMapHourKey(int hour) {
+  if (propMapMode != 1) return hour;
+  if (hour < 3) return 24;
+  int t = ((hour + 2) / 3) * 3;
+  return t > 24 ? 24 : t;
+}
+
 struct WeatherData {
   static const uint8_t DETAIL_COLS = WEATHER_DETAIL_COLS;
   String cityName;
@@ -1956,18 +2371,27 @@ bool lastWeatherFetchOk = true;
 // (prognoza wiatr/porywy w ciagu najblizszych 6 godzin).
 bool weatherAlertStormEnabled = false;
 bool weatherAlertWindEnabled = false;
+bool weatherAlertSnowEnabled = false;
+float weatherAlertSnowThresholdCm = 0.3f;
 float weatherAlertWindThresholdMs = 12.0f;
-String openMeteoUrl = "https://api.open-meteo.com/v1/forecast";
+String openMeteoUrl = "http://api.open-meteo.com/v1/forecast";
 // Sciezki ikon alertu pogodowego (BMP/PNG/JPG w LittleFS). Domyslnie gotowe
 // pliki z data/icon50; uzytkownik moze wgrac wlasne z panelu WWW.
 String weatherIconStormPath = "/icon50/burza.bmp";
 String weatherIconWindPath = "/icon50/wiatr.bmp";
+String weatherIconSnowPath = "/icon50/snieg.bmp";
 const float DEFAULT_WEATHER_ALERT_WIND_THRESHOLD_MS = 12.0f;
+const float DEFAULT_WEATHER_ALERT_SNOW_THRESHOLD_CM = 0.3f;
+const int DEFAULT_WEATHER_ALERT_DISPLAY_SEC = 12;                            // domyslny czas wyswietlania (s)
+const int MIN_WEATHER_ALERT_DISPLAY_SEC = 2;
+const int MAX_WEATHER_ALERT_DISPLAY_SEC = 60;
 const unsigned long WEATHER_ALERT_FETCH_INTERVAL_MS = 15UL * 60UL * 1000UL;  // 15 min
 const unsigned long WEATHER_ALERT_REPEAT_MS = 30UL * 60UL * 1000UL;          // powtorz max co 30 min
-const unsigned long WEATHER_ALERT_DISPLAY_MS = 12000UL;                      // czas wyswietlania
 unsigned long lastWeatherAlertFetchMs = 0;
 bool lastWeatherAlertFetchOk = false;
+int weatherAlertDisplaySec = DEFAULT_WEATHER_ALERT_DISPLAY_SEC;              // czas ekranu + buzera (2..60 s)
+String weatherAlertLastFetchError = "none";  // fix32: powód niepowodzenia
+String weatherAlertLastFetchUrl = "";        // fix33: dokladny URL ostatniego fetch
 unsigned long weatherAlertLastTriggerMs = 0;
 bool weatherAlertScreenActive = false;
 unsigned long weatherAlertScreenUntilMs = 0;
@@ -1975,7 +2399,10 @@ struct WeatherAlertInfo {
   bool active = false;
   bool storm = false;
   bool wind = false;
+  bool snow = false;
   float gustMs = 0.0f;
+  float snowCm = 0.0f;     // najblizsze 6h: sumaryczny opad sniegu [cm]
+  float precipMm = 0.0f;   // najblizsze 6h: sumaryczny opad [mm]
   int weatherCode = -1;
   unsigned long updatedMs = 0;
 } weatherAlertInfo;
@@ -2005,13 +2432,14 @@ unsigned long getQrzLookupIntervalMs() {
   return QRZ_LOOKUP_INTERVAL_DEFAULT_MS;
 }
 
-DXSpot spots[MAX_SPOTS];
+DXSpot *spots = nullptr;
 int spotCount = 0;
-DXSpot potaSpots[MAX_POTA_SPOTS];
+DXSpot *potaSpots = nullptr;
 int potaSpotCount = 0;
-DXSpot hamalertSpots[MAX_POTA_SPOTS];
+DXSpot *hamalertSpots = nullptr;
 int hamalertSpotCount = 0;
 SemaphoreHandle_t dxSpotsMutex = nullptr;
+SemaphoreHandle_t aprsMsgHistoryMutex = nullptr;  // fix54: chroni aprsMsgHistory[] (wyscig UI_Task(rysuje) <-> loopTask(aprsHistoryAdd))
 
 const size_t DX_TIME_MAX_LEN = 24;
 const size_t DX_CALLSIGN_MAX_LEN = 16;
@@ -2063,6 +2491,22 @@ static inline void lockDxSpots() {
 static inline void unlockDxSpots() {
   if (dxSpotsMutex != nullptr) {
     xSemaphoreGive(dxSpotsMutex);
+  }
+}
+
+// fix54: mutex dla historii APRS. drawAprsHistoryScreen (UI_Task, Core 1)
+// czyta String-i z aprsMsgHistory[], a loopTask zapisuje je z aprsHistoryAdd() -
+// wyscig konczyl sie panika StoreProhibited w String::move (backtrace uzytkownika:
+// drawAprsHistoryScreen -> String::move -> String::capacity, EXCVADDR 0x100).
+static inline void lockAprsHistory() {
+  if (aprsMsgHistoryMutex != nullptr) {
+    xSemaphoreTake(aprsMsgHistoryMutex, portMAX_DELAY);
+  }
+}
+
+static inline void unlockAprsHistory() {
+  if (aprsMsgHistoryMutex != nullptr) {
+    xSemaphoreGive(aprsMsgHistoryMutex);
   }
 }
 
@@ -2188,10 +2632,16 @@ const char *NVS_KEY_APRS_ALERT_WX_ENABLED = "alrt_wx_en";
 const char *NVS_KEY_WEATHER_ALERT_STORM = "wxal_storm";
 const char *NVS_KEY_WEATHER_ALERT_WIND = "wxal_wind";
 const char *NVS_KEY_WEATHER_ALERT_WIND_MS = "wxal_windms";
+const char *NVS_KEY_WEATHER_ALERT_SNOW = "wxal_snow";
+const char *NVS_KEY_WEATHER_ALERT_SNOW_CM = "wxal_snowcm";
+const char *NVS_KEY_WEATHER_ALERT_DISPLAY_SEC = "wxal_disp";
 const char *NVS_KEY_WX_ICON_STORM = "wxal_ic_s";
 const char *NVS_KEY_WX_ICON_WIND = "wxal_ic_w";
+const char *NVS_KEY_WX_ICON_SNOW = "wxal_ic_n";
 const char *NVS_KEY_OPENMETEO_URL = "wxal_url";
-const char *DEFAULT_OPENMETEO_URL = "https://api.open-meteo.com/v1/forecast";
+const char *DEFAULT_OPENMETEO_URL = "http://api.open-meteo.com/v1/forecast";
+const bool DEFAULT_ENABLE_BUZZER_ALERT = true;
+const char *NVS_KEY_ENABLE_BUZZER_ALERT = "bzr_al_en";
 const bool DEFAULT_ENABLE_LED_ALERT = true;
 const int DEFAULT_LED_ALERT_DURATION_MS = 5000;
 const int DEFAULT_LED_ALERT_BLINK_MS = 500;
@@ -2215,6 +2665,11 @@ int aprsAlertScreenSeconds = DEFAULT_APRS_ALERT_SCREEN_SEC;
 bool aprsAlertNearbyEnabled = true;
 bool aprsAlertWxEnabled = false;
 float aprsAlertDistanceKm = DEFAULT_APRS_ALERT_DISTANCE_KM;
+bool enableBuzzerAlert = DEFAULT_ENABLE_BUZZER_ALERT;
+// Tryb "Buzzer NOC": cichy sygnal dla alertow APRS - jeden krotki pip (bez
+// melodii wg typu stacji). Gdy aktywny, zwykly Buzzer jest wymuszony OFF.
+bool aprsBuzzerNoc = false;
+const char *NVS_KEY_APRS_BUZZER_NOC = "aprs_bzr_noc";
 bool enableLedAlert = DEFAULT_ENABLE_LED_ALERT;
 int ledAlertDurationMs = DEFAULT_LED_ALERT_DURATION_MS;
 int ledAlertBlinkMs = DEFAULT_LED_ALERT_BLINK_MS;
@@ -2227,6 +2682,26 @@ bool aprsBeaconEnabled = true;
 // ale mozna ustawic np. APZESP/APDW16 - niektore sieci/Digi preferuja wlasny.
 String aprsToCall = "APRS";
 const char *NVS_KEY_APRS_TOCALL = "aprs_tocall";
+// ===== Odpowiadanie na wiadomosci APRS (UI dotykowe, ekran APRS-IS) =====
+// Klikniecie wiersza stacji na liscie APRS-IS otwiera popup z szybkimi
+// odpowiedziami i wpisaniem wlasnego tekstu.
+bool aprsReplyPopupActive = false;      // czy popup odpowiedzi jest otwarty
+String aprsReplyPopupCall = "";         // adresat (znak, moze z SSID)
+String aprsReplyCustom = "";            // wlasny tekst do wyslania
+bool aprsReplyCustomKeyboard = false;   // tryb wpisywania wlasnego tekstu
+unsigned long aprsReplyStatusUntilMs = 0; // do kiedy pokazywac "wyslano/blad"
+String aprsReplyStatusMsg = "";
+bool aprsReplyFromAlert = false;       // popup otwarto z ekranu alertu APRS -> po zamknieciu wroc do alertu
+bool aprsReplyCallInput = false;       // klawiatura edytuje znak docelowy zamiast tresci
+bool aprsReplyLookupActive = false;    // tryb "SZUKAJ": pokaz dane QRZ znaku w popup REPLY
+bool aprsReplyLookupDone = false;      // czy wyszukiwanie sie zakonczylo
+bool aprsReplyLookupFound = false;     // czy znaleziono
+String aprsReplyLookupInfo = "";       // tekst podsumowania znalezionego znaku
+String aprsReplyLookupWantedCall = ""; // znak, dla ktorego czekamy na lookup (async w tle)
+unsigned long aprsReplyLookupStartMs = 0; // kiedy zaczeto lookup (timeout na wynik)
+bool aprsReplyLookupDrawn = false;    // czy popup przerysowano z wynikiem lookupu (flag na 1 redraw)
+bool aprsReplyReturnToMenu = false;    // popup otwarto z menu APRS Setting -> po X wroc tam
+String aprsReplyHistoryFilter = "";    // filtr "rozmowy" po znaku (HISTORIA w popup REPLY)
 // Blokada znakow w alercie APRS (CSV masek). Wpisy z listy NIE wywoluja alertu
 // (uzyteczne, zeby wlasne beaconowanie / lokalne Digi nie spamowalo alarmem).
 // Format tokenow jak lista alertow: CALL, CALL-7, CALL* (dowolny SSID).
@@ -2284,6 +2759,46 @@ const int APRS_ALERT_CLOSE_BTN_W = 26;
 const int APRS_ALERT_CLOSE_BTN_H = 26;
 const int APRS_ALERT_CLOSE_HIT_W = 50;
 const int APRS_ALERT_CLOSE_HIT_H = 50;
+const int APRS_ALERT_REPLY_BTN_X = 350;
+const int APRS_ALERT_REPLY_BTN_Y = 286;
+const int APRS_ALERT_REPLY_BTN_W = 118;
+const int APRS_ALERT_REPLY_BTN_H = 28;
+const int APRS_ALERT_HIST_BTN_X = 12;
+const int APRS_ALERT_HIST_BTN_Y = 286;
+const int APRS_ALERT_HIST_BTN_W = 110;
+const int APRS_ALERT_HIST_BTN_H = 28;
+const int APRS_ALERT_HIST_HIT_W = 130;
+const int APRS_ALERT_HIST_HIT_H = 40;
+const int APRS_HISTORY_SCROLL_Y_TOP = 52;
+const int APRS_HISTORY_SCROLL_Y_BOTTOM = 300;
+const int APRS_HISTORY_SCROLL_X = 455;
+const int APRS_HISTORY_SCROLL_W = 20;
+const int APRS_HISTORY_MAX_ROWS = 11;
+// Historia wiadomosci APRS (RX i TX) do podgladu w alertach (B3).
+// Pojemnik kolowy: najnowsza na gorze, najstarsza wypada gdy pelen.
+// Indeksy 0..size-1 kolejno malejaco / najnowszy wpis jest zawsze na indeksie
+// head-1 (a to, co nadpisujemy po zapelnieniu, to tail).
+struct AprsMsgHistoryEntry {
+  bool rx;          // true = odebrana, false = wyslana
+  String callsign;  // partner (RX: nadawca, TX: odbiorca)
+  String text;
+  unsigned long whenMs;  // monotoniczny czas wpisu
+  time_t whenUnix;       // unix epoch wpisu (do trwalego zapisu i kasowania po miesiacu)
+};
+#define APRSA_MSG_HISTORY_MAX 20
+AprsMsgHistoryEntry *aprsMsgHistory = nullptr;  // PSRAM (fallback DRAM) - patrz aprsHistoryEnsure()
+static void aprsHistoryEnsure();
+int aprsMsgHistoryHead = 0;   // liczba wpisow (0..MAX)
+int aprsMsgHistoryWrite = 0;  // indeks nastepnego zapisu
+bool aprsMsgHistoryActive = false;
+int aprsMsgHistoryScroll = 0;   // offset przewijania (0 = najnowsze)
+bool aprsHistoryDirty = false;            // trwala historia: nowe wpisy nie zapisane do NVS
+unsigned long aprsHistoryDirtyMs = 0;     // kiedy ustawiono dirty (debounce zapisu)
+bool aprsMsgHistoryWasAlert = false;   // wroc do alertu po zamknieciu hist.
+bool aprsMsgHistoryReturnToReply = false; // wroc do popupu APRS REPLY po zamknieciu
+ScreenType aprsMsgHistoryPrevScreen = SCREEN_OFF;  // ekran pod historia (alert sensu na tym boolu)
+bool aprsMsgHistoryHadPrevScreen = false;          // czy mamy zapamietany ekran bazowy
+
 bool aprsAlertScreenActive = false;
 unsigned long aprsAlertScreenUntilMs = 0;
 unsigned long aprsAlertFrameLastToggleMs = 0;
@@ -2303,11 +2818,13 @@ struct AprsAlertCooldownEntry {
   unsigned long lastAlertMs = 0;
 };
 
-AprsAlertCooldownEntry aprsAlertCooldown[MAX_APRS_STATIONS];
+AprsAlertCooldownEntry *aprsAlertCooldown = nullptr;  // PSRAM (fallback DRAM) - patrz aprsCooldownEnsure()
 int aprsAlertCooldownReplaceIdx = 0;
 
-APRSStation aprsStations[MAX_APRS_STATIONS];
+APRSStation *aprsStations = nullptr;  // PSRAM (fallback DRAM) - patrz aprsEnsureStations()
 int aprsStationCount = 0;
+// ~2 KB DRAM oszczedzone: bufor stacji APRS w PSRAM (fallback DRAM).
+static void aprsEnsureStations();
 bool aprsConnected = false;
 bool aprsLoginSent = false;
 unsigned long lastAPRSAttempt = 0;
@@ -2450,6 +2967,26 @@ String uart2ConnectedModule = "none";
 int  gpsRxPin = 18;               // ESP32 RX  <- TX modulu GPS
 int  gpsTxPin = 17;               // ESP32 TX  -> RX modulu GPS
 int  gpsBaud = 9600;              // predkosc NMEA
+// Piny zajete przez inne funkcje - GPS RX/TX z WWW nie moga ich uzywac.
+// TFT: 9(DC) 10(CS) 11(MOSI) 12(SCLK) 13(RSET/nein) 14(MISO) 15(T_CS) 16(T_IRQ),
+// BL=21, buzzer=2, bateria ADC=1/7, RGB=4/5/6. UART2 moze uzywac tylko wolnych.
+static bool gpsPinValid(int p) {
+  if (p < 1 || p > 47) return false;
+  switch (p) {
+    case 1: case 2: case 4: case 5: case 6: case 7:
+    case 9: case 10: case 11: case 12: case 13: case 14:
+    case 15: case 16: case 21:
+      return false;
+    default:
+      return true;
+  }
+}
+// Z NVS/WWW moze przyjsc dowolna liczba - sprowadzam do bezpiecznej pary.
+static void gpsSanitizePins() {
+  if (!gpsPinValid(gpsRxPin)) gpsRxPin = 18;
+  if (!gpsPinValid(gpsTxPin)) gpsTxPin = 17;
+  if (gpsRxPin == gpsTxPin) { if (gpsRxPin == 18) gpsTxPin = 17; else gpsTxPin = 18; }
+}
 bool gpsUseForPosition = false;   // uzywaj pozycji GPS zamiast recznej (NVS gps_use)
 bool gpsFix = false;              // GGA quality > 0
 bool gpsHasPosition = false;      // odebrano poprawna pozycje
@@ -2493,6 +3030,11 @@ static int gpsGsaLastMsgNr = 0;
 
 HardwareSerial gpsSerial(2);
 bool gpsSerialBegun = false;
+SemaphoreHandle_t gpsSerialMux = NULL;
+TaskHandle_t gpsTaskHandle = NULL;
+// Moment startu UART2 - potrzebny watchdogowi, zeby wykryc modul, ktory nie
+// wyslal ANI JEDNEJ ramki (gpsSentenceCount == 0), a nie tylko taki, ktory zamilkl.
+unsigned long gpsUartStartMs = 0;
 int gpsLastBaudApplied = -1, gpsLastRxApplied = -1, gpsLastTxApplied = -1;
 int gpsLastProfileApplied = -1;  // indeks profilu (zmiana wymusza re-konfiguracje)
 // Reczne (z WWW) wartosci pozycji. Gdy "uzywaj GPS" jest wlaczone i jest FIX,
@@ -2500,6 +3042,7 @@ int gpsLastProfileApplied = -1;  // indeks profilu (zmiana wymusza re-konfigurac
 // odbiorcow (APRS, PSK, radar). Po wylaczeniu GPS wracamy do tych wartosci.
 double userLatManual = 0.0, userLonManual = 0.0;
 String userLocatorManual = "";
+String aprsQthName = "";             // opcjonalna miejscowosc (QTH) pokazywana na radarze
 bool userLatLonValidManual = false;
 bool gpsPositionOverrideActive = false;
 
@@ -2540,6 +3083,46 @@ uint16_t callsignColor = 65535; // Default white (0xFFFF)
 // jasnosci (suwak "KOLOR ZEGARA"), WWW (Twoja Stacja) albo dlugie przytrzymanie
 // zegara.
 uint16_t clockDigitsColor = 0xFFFF; // Default white (0xFFFF) - jak czcionka na poczatku bootu
+
+// Tryby koloru duzego zegara (menu koloru zegara / WWW Twoja Stacja).
+// Wzajemnie sie wylaczaja; jeden aktywny tryb steruje kolorem.
+enum ClockColorMode : uint8_t {
+  CLOCK_COLOR_FIXED = 0,
+  CLOCK_COLOR_MIX = 1,          // paleta co minute (opcjonalnie plynne przejscie)
+  CLOCK_COLOR_RAINBOW = 2,      // kazda cyfra w innym kolorze (HSV w czasie)
+  CLOCK_COLOR_TIME_OF_DAY = 3,  // kolor zalezy od pory dnia (+ osobny nocny)
+  CLOCK_COLOR_RANDOM_HOUR = 4,  // losowy kolor co pelna godzine
+  CLOCK_COLOR_BREATH = 5,       // "oddychanie" - jasnosc cyfr pulsuje sinusoidalnie
+};
+uint8_t clockColorMode = CLOCK_COLOR_FIXED;
+
+// Utrzymujemy stare binarne flagi dla kompatybilnosci WWW (clock_mix/rainbow).
+bool clockColorMixActive = false;
+int clockColorMixIndex = 0;
+static int lastMixClockMinute = -1;  // ostatnia minuta, w ktorej zmieniano kolor mix
+bool clockRainbowActive = false;
+
+// Plynne przejscie koloru mix w ciagu minuty (pozycja 1).
+bool clockMixSmooth = true;                 // interpolacja HSV zamiast przeskoku co minute
+int clockMixBlendFrom = 0, clockMixBlendTo = 1;  // indeksy koloru w CLOCK_MIX_PALETTE
+unsigned long clockMixSwitchedAtMs = 0;     // chwila zmiany -> baza interpolacji
+
+// Kolor nocy (uzywany w trybie CLOCK_COLOR_TIME_OF_DAY po zmroku).
+uint16_t clockNightColor = 0xF800; // domyslnie czerwony (nie razi w ciemnosci)
+
+// "Tecza" - kazda cyfra zegara w innym kolorze (paleta HSV przesuwana w czasie).
+static int lastRandomHour = -1;
+static const uint16_t CLOCK_MIX_PALETTE[] = {
+  0xFFFF, // bialy
+  0xFFE0, // zolty
+  0x07FF, // blekit/cyjan
+  0x07E0, // zielony
+  0xF81F, // magenta
+  0xFD20, // pomaranczowy
+  0xF800, // czerwony
+  0x001F, // niebieski
+};
+#define CLOCK_MIX_COUNT (sizeof(CLOCK_MIX_PALETTE) / sizeof(CLOCK_MIX_PALETTE[0]))
 
 // Wybor czcionki znaku i duzego zegara (menu czasu, ekran HAM CLOCK).
 // 0 = wbudowana czcionka TFT_eSPI (bez pliku), 1..CLOCK_FONT_COUNT = pliki
@@ -2603,7 +3186,7 @@ int clockHitX = 40, clockHitY = 125, clockHitW = 400, clockHitH = 70;
 #define BUZZER_LEDC_CHANNEL 1   // kanal 0 zajety przez podswietlenie (BACKLIGHT_PWM_CHANNEL)
 #endif
 #define BUZZER_DUTY 512             // ~50% z 10 bitow - glosnosc piezo
-// Piezo pasywny ma rezonans ~2-4 kHz; tam jest NAJGLOŚNIEJSZY. Nuty 370-1568 Hz
+// Piezo pasywny ma rezonans ~2-4 kHz; tam jest NAJGŁOŚNIEJSZY. Nuty 370-1568 Hz
 // grane nizej sa ciche. Shift o 2 oktawy (x4) wprowadza CALY zakres melodii
 // (1480-6272 Hz) w rejon/nad rezonans - wszystkie nuty slyszalne i glosne.
 // UWAGA: to przesuniecie OKTAW, nie glosnosc - wartosc 10 (x1024) daje 0.4-1.6 MHz,
@@ -2621,12 +3204,18 @@ int clockHitX = 40, clockHitY = 125, clockHitW = 400, clockHitH = 70;
 #define APRS_BEEP_ON_MS 120         // dlugosc pipniecia
 #define APRS_BEEP_GAP_MS 120        // przerwa miedzy pipnieciami
 #define APRS_BEEP_DUTY 600          // stala glosnosc (niezalezna od suwaka alarmu)
+// Cala sekwencja APRS gra ~3 s (ulatwia uslyszenie i rozroznienie typu stacji).
+#define APRS_BEEP_TOTAL_MS 3000
 
 // Suwak glosnosci melodii w menu alarmu (wypelnienie LEDC, 10 bitow => 0..1023).
 // Ustawienia wspolne dla rysowania i hit-testu.
 #define ALM_VOL_MIN 40              // dolny zakres (nie 0, zeby suwak nie byl "głuchy")
-#define ALM_VOL_MAX 1023            // maks. wypelnienie
-#define ALM_VOL_DEFAULT 512         // = BUZZER_DUTY (dotychczasowa glosnosc)
+// Maks. wypelnienie = punkt, w ktorym piezo pasywny gra NAJGŁOŚNIEJ (dla zakresu
+// 40..1023 wychodzilo to przy ~70% => 728). Powyzej ~50% wypelnienia piezo na
+// jednym GPIO CICHNIE, wiec dawny zakres do 1023 dawal "słabszy dzwiek" przy
+// suwaku im blizej 100%. Koniec suwaka to teraz najglosniejszy mozliwy dzwiek.
+#define ALM_VOL_MAX 728
+#define ALM_VOL_DEFAULT ALM_VOL_MAX  // domyslnie alarm gra najglosniej
 
 bool alarmEnabled = false;          // czy alarm w ogole dziala
 int alarmHour = 7;                  // godzina alarmu (0..23)
@@ -2634,6 +3223,7 @@ int alarmMinute = 0;                // minuta (0..59)
 uint8_t alarmDaysMask = 0x7F;       // bity 0..6 = nd..sob (domyslnie codziennie)
 int alarmMelody = 0;                // wybrany dzwiek (0..ALARM_MELODY_COUNT-1)
 int alarmVolume = ALM_VOL_DEFAULT;  // glosnosc buzzera (wypelnienie LEDC, 0..1023)
+int aprsBeepVolume = ALM_VOL_DEFAULT;  // glosnosc beepow APRS (wypelnienie LEDC)
 
 // Menu alarmu (modalne, jak menu koloru znaku).
 bool alarmMenuActive = false;
@@ -2665,6 +3255,18 @@ int aprsBeepStep = 0;                    // 0..APRS_BEEP_COUNT-1
 unsigned long aprsBeepPhaseUntilMs = 0;
 bool aprsBeepToneOn = false;
 unsigned long aprsBeepMutedUntilMs = 0;  // okno ciszy po alarmie/potwierdzeniu
+bool aprsBeepSingleShot = false;         // NOC: 1 pik, bez zapetlania sekwencji
+unsigned long lastNocBeepMs = 0;         // globalny cooldown NOC (gesty ruch APRS)
+// Min. odstęp między pikami "Buzzer NOC", nawet gdy alerty nadciagaja od wielu stacji.
+const unsigned long APRS_NOC_BEEP_GAP_MS = 5000;
+// Liczba nut biezacej sekwencji (per typ stacji). Ustawiana razem z
+// aprsBeepActive w aprsBeepStartPattern (main loop), czytana w aprsBeepUpdate.
+volatile uint8_t aprsBeepSeqTotal = 0;
+// Wskaznik na biezaca tablice nut (AprsBeepNote*). Typ void*, bo struktura
+// jest zdefiniowana dopiero ponizej; ustawia go aprsBeepStartPattern.
+volatile const void *aprsBeepSeqPtr = 0;
+// Moment startu sekwencji - sygnal gra co najmniej 3 s (petla nut).
+volatile unsigned long aprsBeepStartedAtMs = 0;
 
 // Ekran modalny dzwoniacego alarmu (jak alert APRS/pogodowy) - widoczny na
 // dowolnym ekranie, zeby nie przegapic alarmu. Auto-stop po ALARM_RING_DISPLAY_MS.
@@ -2899,11 +3501,29 @@ String clusterFilterCommands = "";        // Dodatkowe komendy filtrĂ„â€š
 
 // Status poĂ„Ä…Ă˘â‚¬ĹˇÄ‚â€žĂ˘â‚¬Â¦czenia
 bool wifiConnected = false;
+// fix30: watchdog DNS - flaga wymuszenia reconnectu (ustawia task tla, wykonuje loop()).
+static volatile bool netDnsReconnectRequested = false;
+static volatile int netDnsFailCount = 0;
+
+static TaskHandle_t netDnsWatchdogTaskHandle = nullptr;
 bool telnetConnected = false;
 unsigned long lastTelnetAttempt = 0;
+// Backoff dla DX Cluster: po nieudanym connect() rosnie (5s->10s->...->5min)
+// i resetuje sie po udanym polaczeniu. Bez tego nieosiagalny host (np.
+// zablokowany port 7300) powodowal probe co ~4 s w kolko, co glodzilo
+// wolna pamiec TLS i wywolywalo HTTP -1 / -32512 w innych HTTPS taskach.
+unsigned long clusterBackoffMs = 0;
 unsigned long lastNTPUpdate = 0;
 unsigned long lastWiFiReconnectAttempt = 0;
 unsigned long lastPotaAttempt = 0;
+
+// Laczenie z DX Cluster przeniesione do osobnego taska (clusterBgTask).
+// telnetClient.connect() do dxspots.com mogl wisiec ~18 s i blokowal loop(),
+// przez co gpsUpdate() i loopPskMqtt() nie dzialaly (ikona GPS szarzala,
+// spoty PSK dochodzily bardzo wolno). Task tla absorbuje ten czas.
+static TaskHandle_t clusterConnectTaskHandle = nullptr;
+static volatile bool clusterConnectReq = false;      // loop prosi o probe laczenia
+static volatile bool clusterConnectBusy = false;     // task w trakcie laczenia
 
 const uint8_t RGB_LED_RED_PIN = 4;
 const uint8_t RGB_LED_GREEN_PIN = 5;
@@ -2939,12 +3559,13 @@ float batteryDividerCal = 1.0f;   // mnożnik kalibracji (np. 0.98 gdy dzielnik 
 float battCalVref = 0.0f;          // ost. wpisane "Rzeczywiste napiecie" (zapamietane w NVS)
 float batteryVoltOffset = 0.0f;   // offset w woltach (korekta stałego przesunięcia)
 
-// Zakresy napięcia akumulatora Li-ion (SONY GB/T-18287, 3.8 V nominalne).
+// Zakresy napięcia ogniwa Li-ion/LiPo pojedyncze (3.7 V nominalne,
+// 4.2 V pełne naładowanie) - np. BLY 102050 czy 18650.
 // Skala procentowa jest zsynchronizowana z krzywą kBatteryCurve() poniżej:
-// 3.80 V = 100% (pełne naładowanie), 3.00 V = 0% (rozładowany).
-#define BATTERY_VOLTAGE_MAX 3.8f      // 100% (pełne naładowanie)
+// 4.20 V = 100% (pełne naładowanie), 3.00 V = 0% (rozładowany).
+#define BATTERY_VOLTAGE_MAX 4.2f      // 100% (pełne naładowanie)
 #define BATTERY_VOLTAGE_NOM 3.7f      // wartość nominalna
-#define BATTERY_VOLTAGE_LOW 3.3f      // niski poziom (pomarańczowy)
+#define BATTERY_VOLTAGE_LOW 3.5f      // niski poziom (pomarańczowy)
 #define BATTERY_VOLTAGE_MIN 3.0f      // 0% rozładowany (czerwony)
 #define BATTERY_VOLTAGE_CUTOFF 3.0f   // 0% ochrona wyłącza
 
@@ -2956,7 +3577,15 @@ unsigned long lastBatteryCheckMs = 0;
 float batteryVoltage = 0.0f;
 int batteryPercentage = 0;
 bool batteryLowWarningShown = false;
-bool batteryCharging = false;  // Rozpoznawanie ładowania (napięcie > 4.08V)
+bool batteryCharging = false;  // Rozpoznawanie ładowania (napięcie > 3.9V)
+// Wygladzanie pomiaru: surowe ADC szarpie, a krzywa procentowa ma male przeciecia
+// punktow - EMA + odrzucanie szpilek daje stabilny odczyt bez migania procentu.
+float batteryVoltageSmoothed = 0.0f;
+bool batterySmoothedInit = false;
+// Wygladzanie RSSI do paskow WiFi (EMA) - sam surowy RSSI oscyluje i belki
+// skakaly przy granicach progow (np. -55/-67/-78 dBm).
+float wifiRssiFiltered = 0.0f;
+bool wifiRssiInit = false;
 
 // --- Konfiguracja z WWW (informacyjna) ---
 // Typ modulu ladowania akumulatora (lista dostepnych ukladow ladowania).
@@ -2970,7 +3599,7 @@ const char *NVS_KEY_BAT_MAH = "bat_mah";
 const char *NVS_KEY_BAT_TYPE = "bat_type";
 
 // Maksymalny indeks obslugiwanego modulu ladowania (patrz chargerModuleName).
-static const int CHARGER_MODULE_MAX = 14;
+static const int CHARGER_MODULE_MAX = 28;
 
 // Czytelne nazwy modulow (uzywane na ekranie monitora i w WWW).
 const char* chargerModuleName(int type) {
@@ -2989,6 +3618,20 @@ const char* chargerModuleName(int type) {
     case 11: return "CN3791";
     case 12: return "IP5306";
     case 13: return "IP5328";
+    case 14: return "MH-CD42";
+    case 15: return "TP5100";
+    case 16: return "CN3163";
+    case 17: return "CN3085";
+    case 18: return "CN3046";
+    case 19: return "LTC4054";
+    case 20: return "ME4054";
+    case 21: return "IP2325";
+    case 22: return "BQ25895";
+    case 23: return "BQ25601";
+    case 24: return "BQ24195";
+    case 25: return "SY6912";
+    case 26: return "LT3652";
+    case 27: return "CN3302";
     default: return "Inny";
   }
 }
@@ -3052,13 +3695,29 @@ float readBatteryVoltage() {
   return (v1 > v2) ? v1 : v2;
 }
 
-// Charakterystyka rozładowania akumulatora Li-ion (SONY GB/T-18287) w skali
-// użytkownika: 3.80 V = 100% (pełne), 3.00 V = 0% (rozładowany). Kształt krzywej
-// oddaje realne plateau ogniwa: napięcie trzyma się długo w okolicach 3.5-3.7 V,
-// a poniżej 3.3 V spada szybko.
+// Surowy pomiar (bez kalibracji divider/offset) - potrzebny do menu kalibracji
+// baterii, by przeliczyc "rzeczywiste V" na zywych odczytach w trakcie korekty.
+// Wartosc = max(pinMv)/1000 * BATTERY_VOLTAGE_DIVIDER, bez batteryDividerCal
+// i bez batteryVoltOffset.
+#ifndef BATTERY_MONITORING_ENABLED
+float readBatteryVoltageRaw() { return 0.0f; }
+#else
+float readBatteryVoltageRaw() {
+  float v1 = batteryTrimmedMeanMv(BATTERY_ADC_PIN, 12, 2) / 1000.0f * BATTERY_VOLTAGE_DIVIDER;
+  float v2 = batteryTrimmedMeanMv(BATTERY_ADC_PIN2, 12, 2) / 1000.0f * BATTERY_VOLTAGE_DIVIDER;
+  if (v1 <= 0.05f) return v2;
+  if (v2 <= 0.05f) return v1;
+  return (v1 > v2) ? v1 : v2;
+}
+#endif
+
+// Charakterystyka rozładowania ogniwa Li-ion/LiPo 1S w skali użytkownika:
+// 4.20 V = 100% (pełne naładowanie), 3.00 V = 0% (rozładowany). Kształt krzywej
+// oddaje realne plateau ogniwa (np. BLY 102050 / 18650): napięcie trzyma się
+// długo w okolicach 3.5-3.8 V, a poniżej 3.5 V spada szybko.
 static const struct { float v; int pct; } kBatteryCurve[] = {
-  {3.80f, 100}, {3.70f, 88}, {3.60f, 74}, {3.50f, 58}, {3.40f, 42},
-  {3.30f, 26}, {3.20f, 13}, {3.10f, 6}, {3.00f, 0},
+  {4.20f, 100}, {4.10f, 92}, {4.00f, 84}, {3.90f, 74}, {3.80f, 62},
+  {3.70f, 48}, {3.60f, 34}, {3.50f, 20}, {3.40f, 9}, {3.30f, 3}, {3.00f, 0},
 };
 
 // Funkcja obliczania procentu naładowania (interpolacja krzywej Li-ion)
@@ -3094,18 +3753,33 @@ bool updateBatteryStatus() {
     batteryVoltage = 0.0f;
     batteryPercentage = 0;
     batteryCharging = false;
+    batterySmoothedInit = false;
     return false;
   }
 
-  batteryVoltage = v;
+  // Stabilizacja pomiaru: pojedynczy odczyt ADC potrafi odskoczyc (szpilka) lub
+  // wahac sie wokol punktu krzywej. Odrzucamy nagly skok >0.35 V od poprzedniego
+  // wygladzonego (pomiar z dwoch pinow/12 probek nie ma prawa tak skoczyc), a
+  // reszte przepuszczamy przez EMA, zeby procent nie migal przy granicach progow.
+  if (batterySmoothedInit) {
+    if (fabsf(v - batteryVoltageSmoothed) > 0.35f) {
+      return false;  // szpilka/odskok - ignorujemy ten cykl
+    }
+    batteryVoltageSmoothed = batteryVoltageSmoothed * 0.7f + v * 0.3f;
+  } else {
+    batteryVoltageSmoothed = v;
+    batterySmoothedInit = true;
+  }
+
+  batteryVoltage = batteryVoltageSmoothed;
   batteryPercentage = calculateBatteryPercentage(batteryVoltage);
 
-  // Wykrywanie ładowania: powyżej 4.08 V uznajemy, że podłączona jest ładowarka
-  // (ładowanie ogniwa Li-ion podnosi napięcie do ~4.1-4.4 V). Histereza 0.1 V
-  // (kasowanie poniżej 3.98 V) zapobiega miganiu ikony przy granicy.
-  if (batteryVoltage > 4.08f) {
+  // Wykrywanie ładowania: powyżej 3.9 V uznajemy, że podłączona jest ładowarka
+  // (moduł MH-CD42/TP4056 podnosi napięcie ogniwa podczas ładowania).
+  // Histereza 0.1 V (kasowanie poniżej 3.8 V) zapobiega miganiu ikony przy granicy.
+  if (batteryVoltage > 3.9f) {
     batteryCharging = true;
-  } else if (batteryVoltage < 3.98f) {
+  } else if (batteryVoltage < 3.8f) {
     batteryCharging = false;
   }
 
@@ -3191,9 +3865,16 @@ struct QrzCacheEntry {
   unsigned long fetchedAtMs;
 };
 const int QRZ_CACHE_SIZE = 20;
-QrzCacheEntry qrzCache[QRZ_CACHE_SIZE];
+QrzCacheEntry *qrzCache = nullptr;  // PSRAM (fallback DRAM) - patrz qrzEnsureCache()
+// fix57: wymuszony lookup w popupie QRZ - pomija odczyt cache (swieze dane).
+static bool qrzBypassCache = false;
+static void qrzEnsureCache();
 bool isQrzCacheKnownMissing(const String &callsign, unsigned long ttlMs);
 void writeQrzNegativeCache(const String &callsign);
+bool getQrzCacheFresh(const String &callsign, String &outGrid, String &outCountry, String &outName,
+                      String &outEmail, String &outQth, double &outLat, double &outLon, bool &outHasLatLon,
+                      unsigned long ttlMs, String *outSource);
+void enqueueQrzLookup(const String &callsign);
 
 // Forward declarations
 void drawSystemInfo();
@@ -3203,45 +3884,101 @@ static uint16_t getPskBandColor(int band);
 static uint16_t getDxColor(float distance);
 bool pskFetchAllowed(unsigned long now);
 void drawIssPassTracking();
+void updateIssDynamicDisplay();   // fix54: ISS klatka (pushSprite) rysowana w UI_Task
 static void drawRadiosondeMarkers(uint16_t landCol, uint16_t outCol, uint16_t bdrCol,
                                   uint16_t textCol, uint16_t qthCol, uint16_t accent,
                                   bool restoreMap = false);
 void drawRadiosondyScreen();
+static void requestLiveFetchInBackground();
 
 // ========== INICJALIZACJA TFT (ESP32-S3 N16R8 + ILI9488) ==========
 #ifdef ENABLE_TFT_DISPLAY
-void setupBacklightPwm() {
+// STEROWANIE PWM z diagnostyka (08.11.2026).
+// Diagnoza pomiarami usera:
+//   - PWM LEDC duty=255 (100%): GPIO21 = 1,08V, ekran szary
+//   - digitalWrite(HIGH) bez PWM:  GPIO21 = 3,16V stabilnie, ekran bialy
+// Uzytkownik chce regulacji jasnosci, wiec PWM musi dzialac. Ta wersja loguje
+// dokladnie:
+//   [BL][DBG] duty=255/255 -> ledcWrite(ch=0, 255)
+//   [BL][DBG] ledcRead(ch=0) = 255, ledcReadFreq = 5000, res=8
+// Dzieki temu jednoznacznie okreslimy, czy software pisze 255 (a sprzet nie
+// napędza), czy ktoras sciezka zapisuje za male duty (np. 25%).
+// (stary blok LEDC usuniety - backlight sterowany software PWM w sekcji ponizej)
+
+// STEROWANIE JASNOŚCIĄ przez SOFTWARE PWM na hw_timer (08.11.2026).
+// Diagnoza pomiarami usera:
+//   - PWM LEDC duty=255 (100%): GPIO21 = 1,08V, ekran szary (LEDC nie napędza)
+//   - digitalWrite(HIGH) bez PWM:  GPIO21 = 3,16V stabilnie, ekran biały
+// Wniosek: w tym projekcie sprzętowy LEDC nie napędza GPIO21 (pin zostaje
+// wiszący i zewnetrzny tor LED sciaga go do ~1,1V). digitalWrite działa.
+// Rozwiązanie: software PWM. hw_timer co 50us (20kHz) przełącza pin:
+//   - w pierwszej fazie okresu trzyma HIGH (przez duty_us),
+//   - w drugiej fazie LOW (przez 50us - duty_us).
+// Przy 100% pin jest NON-STOP HIGH => 3,3V, biel. Przy 0% -> LOW (gaszenie).
+// Regulacja 0-100% działa w pełnym zakresie. LEDC na backlight: WYŁĄCZONY.
+static volatile uint32_t swPwmPin  = 0xFFFFFFFF; // 0xFFFFFFFF = timer nieaktywny
+static volatile uint32_t swPwmDuty = 50;         // 0..50 (100% = 50)
+static volatile uint8_t  swPwmOn   = 1;
+
+// ISR co 50us (20kHz). Krok PWM co 1/50 cyklu => regulacja co 2% jasnosci.
+// 100% = pin non-stop HIGH, 0% = pin LOW, w pozostalych = przełączanie faz.
+static void IRAM_ATTR swPwmTimerIsr() {
+  static volatile uint32_t cnt = 0;
+  if (swPwmPin == 0xFFFFFFFF) return;
+  if (swPwmDuty == 50) {        // 100% - stale HIGH (biel)
+    digitalWrite(swPwmPin, HIGH);
+    cnt = 0;
+    return;
+  }
+  if (swPwmDuty == 0) {         // 0% - stale LOW (gasi)
+    digitalWrite(swPwmPin, LOW);
+    cnt = 0;
+    return;
+  }
+  cnt++;
+  if (cnt >= 50) cnt = 0;
+  digitalWrite(swPwmPin, (cnt < swPwmDuty) ? HIGH : LOW);
+}
+
+static hw_timer_t *swPwmTimer = NULL;
+void setupSwBacklightPwm() {
 #if (TFT_BL_PIN >= 0)
+  swPwmPin = TFT_BL_PIN;
   pinMode(TFT_BL_PIN, OUTPUT);
-  digitalWrite(TFT_BL_PIN, TFT_BL_INVERTED ? LOW : HIGH);
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
-  // Arduino ESP32 core 3.x LEDC API
-  ledcAttach(TFT_BL_PIN, BACKLIGHT_PWM_FREQ, BACKLIGHT_PWM_RES_BITS);
-#else
-  // Arduino ESP32 core 2.x LEDC API
-  ledcSetup(BACKLIGHT_PWM_CHANNEL, BACKLIGHT_PWM_FREQ, BACKLIGHT_PWM_RES_BITS);
-  ledcAttachPin(TFT_BL_PIN, BACKLIGHT_PWM_CHANNEL);
-#endif
+  digitalWrite(TFT_BL_PIN, HIGH);
+  swPwmTimer = timerBegin(0, 80, true);  // prescaler 80 => 1us na tick
+  timerAttachInterrupt(swPwmTimer, &swPwmTimerIsr, true);
+  timerAlarmWrite(swPwmTimer, 50, true); // 50us okres -> 20kHz
+  timerAlarmEnable(swPwmTimer);
+  Serial.println("[BL] Software PWM (hw_timer 20kHz) na GPIO21; pelna jasnosc 0-100%");
 #endif
 }
 
-// Zapis surowego wypelnienia PWM podswietlenia. Na rdzeniu 2.x ledcWrite()
-// przyjmuje KANAL (0..15), a nie numer GPIO - wywolanie ledcWrite(TFT_BL_PIN,...)
-// z pinem 21 jest po cichu ignorowane (chan >= LEDC_CHANNELS), wiec podswietlenie
-// NIE gaslo. W rdzeniu 3.x ledcWrite() przyjmuje pin. Ta funkcja izoluje obie
-// roznice, zeby zarowno jasnosc jak i usypianie ekranu dzialaly poprawnie.
+void setSwBacklightPercent(int pct) {
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  swPwmOn = (pct > 0);
+  swPwmDuty = (pct * 50) / 100;       // 0..50 (50 = 100%)
+  if (swPwmPin != 0xFFFFFFFF) {
+    if (!swPwmOn) {
+      digitalWrite(swPwmPin, LOW);
+    } else if (swPwmDuty == 50) {
+      digitalWrite(swPwmPin, HIGH);
+    }
+  }
+}
+
+// Patrz: writeBacklightDuty - zastępczo przesyłamy do software PWM.
 static void writeBacklightDuty(uint32_t duty) {
 #if (TFT_BL_PIN >= 0)
-  uint32_t dutyMax = (1U << BACKLIGHT_PWM_RES_BITS) - 1U;
-  if (duty > dutyMax) duty = dutyMax;
-  if (TFT_BL_INVERTED) {
-    duty = dutyMax - duty;
-  }
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
-  ledcWrite(TFT_BL_PIN, duty);
-#else
-  ledcWrite(BACKLIGHT_PWM_CHANNEL, duty);
+  int pct = (duty * (1U << BACKLIGHT_PWM_RES_BITS)) / ((1U << BACKLIGHT_PWM_RES_BITS) - 1U);
+  setSwBacklightPercent(pct);
 #endif
+}
+
+void setupBacklightPwm() {
+#if (TFT_BL_PIN >= 0)
+  setupSwBacklightPwm();
 #endif
 }
 
@@ -3286,8 +4023,13 @@ bool tftIsNightTime() {
   if (weatherData.iconCode.endsWith("n")) return true;
   if (weatherData.iconCode.endsWith("d")) return false;
   struct tm ti;
-  if (getLocalTime(&ti, 1)) return (ti.tm_hour < 6 || ti.tm_hour >= 18);
-  return false;
+  // Przed synchronizacja NTP (lub przy braku RTC) getLocalTime zwraca czas od
+  // startu ~1970-01-01 (godzina 0 -> "noc"). Taki czas NIE jest podstawa do
+  // wlaczenia nocnego obnizenia jasnosci - inaczej po resecie ekran przygasal
+  // do czasu synchronizacji. Rok < 2025 (tm_year < 125) = czas nieustawiony.
+  if (!getLocalTime(&ti, 1)) return false;
+  if (ti.tm_year < 125) return false;
+  return (ti.tm_hour < 6 || ti.tm_hour >= 18);
 }
 
 int effectiveBacklightPercent() {
@@ -3356,6 +4098,10 @@ static void backlightWatchdogLoop() {
   lastBacklightWatchdogMs = now;
   // Podczas bootu PWM jest wymuszony na 100% (biale litery na czarnym tle).
   if (bootSequenceActive) return;
+  // Podczas usypiania ekranu NIE wlaczaj podswietlenia z powrotem - watchdog
+  // co sekunde przywrocilby jasnosc >=MIN_BACKLIGHT_PERCENT i zniszczyl efekt
+  // oszczedzania energii (enterScreenSleep wylaczyl PWM przez writeBacklightDuty(0)).
+  if (screenSleepActive) return;
   // setBacklightPercentRaw loguje TYLKO gdy percent != backlightPercent
   // (czyli gdy cos realnie zmienilo jasnosc); na co dzien jest cichy.
   // applyEffectiveBacklight() logowal ZAWSZE -> zapychal serial log co sekunde.
@@ -3415,24 +4161,13 @@ void applyTftInversion() {
 // startupowa TFT_eSPI (ILI9488_Init.h).
 void initTFTGamma() {
   if (!tftInitialized) return;
-  // MAKSYMALNY KONTRAST BIELI (02.11.2026).
-  // Krzywa pozostaje FABRYCZNA - to najjasniejszy mozliwy punkt bieli: ostatni
-  // rejestr E0/E1 = 0x0F (pelna amplituda bieli), pierwszy = 0x00 (czerń).
-  // Jakiekolwiek podbicie rejestrow mid/high (jak w applyPanelBrightnessBoost)
-  // i VCOM (0x14/0x18) unosi szarosc i PSULO kontrast bialych liter - sprawdzone
-  // w commicie 8cc2c4c. Dla maksymalnego kontrastu: czysta biel (0x0F) na
-  // najglebszej czerni, VCOM fabryczny 0x12.
-  static const uint8_t gamP[] = {0x00,0x03,0x09,0x08,0x16,0x0A,0x3F,0x78,0x4C,0x09,0x0A,0x08,0x16,0x1A,0x0F};
-  static const uint8_t gamN[] = {0x00,0x16,0x19,0x03,0x0F,0x05,0x32,0x45,0x46,0x04,0x0E,0x0D,0x35,0x37,0x0F};
-  tft.writecommand(0xE0);
-  for (uint8_t v : gamP) tft.writedata(v);
-  tft.writecommand(0xE1);
-  for (uint8_t v : gamN) tft.writedata(v);
-  tft.writecommand(0xC5);
-  tft.writedata(0x00);
-  tft.writedata(0x12);
-  tft.writedata(0x80);
-  Serial.println("[TFT] Gamma/VCOM fabryczna = MAKSYMALNY KONTRAST BIELI (czysta biel, gleboka czern)");
+  // TEST ELIMINACYJNY (08.11.2026): NIE piszemy zadnych rejestrow gamma/VCOM.
+  // Zostawiamy tabele ustawiona przez tft.begin() (TFT_eSPI ILI9488_Init.h) -
+  // dokladnie ten stan, w jakim v1.1 mial SNIEZNOBIALE litery. Wlasny zapis
+  // 0xE0/0xE1/0xC5 mogl konfliktowac z fabrycznym strojeniem panela (niektore
+  // panele maja fabryczny VCOM inny niz 0x12) i dawac "szare litery" na calym
+  // ekranie od poczatku bootu. Wiec nie piszemy nic - czysty no-op.
+  Serial.println("[TFT] Gamma/VCOM: BEZ ZAPISU (stan z tft.begin, jak v1.1)");
 }
 
 void applyPanelBrightnessBoost() {
@@ -3469,7 +4204,9 @@ void initTFT() {
   
   // Podświetlenie i reset muszą być na prawdziwych wyjściach GPIO.
   setupBacklightPwm();
-  applyEffectiveBacklight();
+  // Podświetlenie włączymy dopiero PO ustawieniu czarnego tła (inaczej przez
+  // chwilę świeci treść VRAM -> "biały błysk" na starcie).
+  writeBacklightDuty(0);
 #if (TFT_RST >= 0)
   pinMode(TFT_RST, OUTPUT);
   digitalWrite(TFT_RST, HIGH);
@@ -3497,17 +4234,29 @@ void initTFT() {
   tft.fillScreen(TFT_WHITE);
 #endif
 
+  // Wczytaj geometrię ekranu z NVS zanim zastosujemy rotację/inwersję — dzięki
+  // temu boot (drawBootScreen) od pierwszej klatki używa ustawień użytkownika,
+  // a nie wartości domyślnych (czytanych wcześniej tylko w loadPreferences()).
+  if (preferences == nullptr) {
+    preferences = new Preferences();
+  }
+  preferences->begin("dxcluster", false);
+  tftRotation = preferences->getUChar("tft_rot", 3);
+  if (tftRotation > 3) tftRotation = 1;
+  touchRotation = preferences->getUChar("touch_rot", tftRotation);
+  if (touchRotation > 3) touchRotation = 1;
+  tftInvertColors = sanitizeTftInvertSetting(preferences->getBool("tft_inv", true));
+  preferences->end();
+
   applyTftRotation();
-  // Wymus inwersje OFF na czas bootu (czarny ekran + biale litery), zamiast
-  // uzupelniac global (domyslnie true z TFT_INVERSION_ON w tft_setup.h). Bez
-  // tego boot startowal z 0x21 (inwersja ON), a po loadPreferences przechodzil
-  // na 0x20 -> nagla zmiana kolorow w okolicy "Config load".
-  tft.invertDisplay(false);
-  tft.writecommand(0x20);
-  Serial.println("[TFT] Boot: inwersja OFF (0x20) - czarne tlo, biale litery");
+  applyTftInversion();
+  Serial.printf("[TFT] Boot: rotacja=%d inwersja=%d\n", tftRotation, (int)tftInvertColors);
   // Czarny (nie bialy) - init nie moze konczyc sie jasnym blyskiem, a ekran
-  // startowy i tak zaczyna od czarnego tla (drawBootScreen/drawSplashScreen).
+  // glownego zegara i tak zaczyna od czarnego tla (drawScreen/drawBootScreen).
   tft.fillScreen(TFT_BLACK);
+  // Podświetlenie włączamy dopiero po ustawieniu czarnego tła i poprawnej
+  // geometrii — brak białego błysku przy starcie.
+  applyEffectiveBacklight();
 
   // Dotyk XPT2046 na tej samej magistrali SPI co TFT (osobny CS).
 #if TOUCH_ENABLED
@@ -3538,6 +4287,8 @@ void initTFT() {
   tftBootPrintLine("=== TFT zainicjalizowany OK ===");
 }
 
+static void drawBootWifiStatus();
+
 void drawBootScreen() {
   if (!tftInitialized) {
     return;
@@ -3549,6 +4300,7 @@ void drawBootScreen() {
   tft.setTextSize(1);
   bootLogY = 2;
   tft.setCursor(2, bootLogY);
+  drawBootWifiStatus();
 }
 
 void tftBootPrintLine(const String &line) {
@@ -3566,165 +4318,6 @@ void tftBootPrintLine(const String &line) {
   }
 }
 
-void drawWelcomeScreenYellow() {
-  if (!tftInitialized) {
-    return;
-  }
-
-  // Ekran powitalny moze byc zastapiony wlasna grafika (/welcome.<ext>),
-  // wgrana przez WWW (zakladka TFT -> "Grafika na ekran", cel "Ekran powitalny").
-  if (littleFsReady) {
-    for (const char *cand : {"/welcome.bmp", "/welcome.png", "/welcome.jpg", "/welcome.jpeg"}) {
-      if (!LittleFS.exists(cand)) continue;
-      if (drawImageFromFS(cand)) {
-        Serial.printf("[Welcome] Zaladowano ekran powitalny: %s\n", cand);
-        tft.setTextSize(1);
-        tft.setTextColor(TFT_LIGHTGREY);
-        tft.setCursor(240 - 80, 310);
-        tft.print("Kliknij ekran aby kontynuowac...");
-        return;
-      }
-      Serial.printf("[Welcome] Plik %s istnieje, ale dekodowanie nie udalo sie\n", cand);
-    }
-  }
-
-  tft.fillScreen(TFT_BLACK);
-
-  // Jedna linia tytulu z wersja firmware (FIRMWARE_VERSION = "1.2d").
-  // Polskie znaki - wymaga UTF-8 w zrodle (--utf8-source).
-  String lines[5];
-  lines[0] = "ESP32-HAM-CLOCK v" FIRMWARE_VERSION;
-  lines[1] = "Projekt bazowy: Konrad Wiśniewski SP3KON";
-  lines[2] = "Adaptacja i rozwój: Tomasz SP9TNV.";
-  lines[3] = "Kontakt: SP9TNV@gmail.com";
-  lines[4] = "Projekt udostępniany na licencji MIT.";
-
-  // Wiekszy font VLW (DejaVu Sans 21 pt, polskie znaki). Gdy brak pliku/pamieci,
-  // spadamy na ROM Font 2 (16 px, bez diakrytykow) - i tak sie zmiesci.
-  bool smooth = littleFsReady && LittleFS.exists(WELCOME_FONT_FILE) && ESP.getFreeHeap() > 80000;
-  if (smooth) {
-    tft.loadFont(WELCOME_FONT_NAME, LittleFS);
-
-    int lineH = tft.fontHeight() + 2;
-    int textH = lineH * 5;
-
-    // Godlo PZK (romb) nad tekstem, jesli plik jest w LittleFS.
-    int logoH = 0, logoY = 0;
-    if (LittleFS.exists(PZK_LOGO_FILE)) {
-      logoH = PZK_LOGO_H;
-      logoY = (320 - (logoH + 10 + textH)) / 2;
-      if (drawBmpFromFS(PZK_LOGO_FILE, (480 - PZK_LOGO_W) / 2, logoY)) {
-        logoY += logoH + 10;
-      } else {
-        logoH = 0;
-      }
-    }
-    // Gdy jest godlo - blok tekstu tuz pod nim; inaczej optycznie w dol (+18 px,
-    // bo litera bazowa lezy w dolnej czesci wiersza i ogonki schodza ponizej).
-    int y = (logoH > 0) ? logoY : (320 - textH) / 2 + 18;
-
-    for (int i = 0; i < 5; i++) {
-      tft.setTextColor(TFT_WHITE, TFT_BLACK);
-      tft.setCursor((480 - tft.textWidth(lines[i])) / 2, y);
-      tft.print(lines[i]);
-      y += lineH;
-    }
-    tft.unloadFont();
-    return;
-  }
-
-  // Fallback: ROM Font 2 (16 px), tekst bez polskich ogonkow.
-  const char *ascii[5] = {
-    "ESP32-HAM-CLOCK v" FIRMWARE_VERSION,
-    "Projekt bazowy: Konrad Wisniewski SP3KON",
-    "Adaptacja i rozwoj: Tomasz SP9TNV.",
-    "Kontakt: SP9TNV@gmail.com",
-    "Projekt udostepniany na licencji MIT."
-  };
-  const int lineH = 24;
-  const int textH = lineH * 5;
-  int y;
-  if (LittleFS.exists(PZK_LOGO_FILE) &&
-      drawBmpFromFS(PZK_LOGO_FILE, (480 - PZK_LOGO_W) / 2, (320 - (PZK_LOGO_H + 10 + textH)) / 2)) {
-    y = (320 - (PZK_LOGO_H + 10 + textH)) / 2 + PZK_LOGO_H + 10;
-  } else {
-    y = (320 - textH) / 2 + 4;
-  }
-  for (int i = 0; i < 5; i++) {
-    uiWelcomeText(y, ascii[i], 2, TFT_WHITE);
-    y += lineH;
-  }
-}
-
-// Rysuje wysrodkowana linie ekranu powitalnego (czarny ekran, bialy tekst).
-// Font 2 = 16 px, wiec linia jest czytelna; dluzsze napisy mierzone i centrowane.
-static void uiWelcomeText(int y, const char *txt, uint8_t font, uint16_t color) {
-  tft.setTextSize(1);
-  tft.setTextColor(color, TFT_BLACK);
-  int w = tft.textWidth(txt, font);
-  int x = (480 - w) / 2;
-  if (x < 4) x = 4;
-  tft.setCursor(x, y);
-  tft.setTextDatum(TL_DATUM);
-  tft.print(txt);
-}
-
-// Ekran startowy z grafika (splash). Wczytuje PLIK, ktory wrzucisz do data/
-// (np. splash.png / splash.bmp) lub przez upload na urzadzenie.
-// Obsluguje: BMP 24/16-bit, PNG, JPG (przez drawImageFromFS -> dekodery).
-void drawSplashScreen() {
-  if (!tftInitialized) {
-    return;
-  }
-
-  tft.fillScreen(TFT_BLACK);
-  const int centerX = 240;
-
-  // Kolejnosc = priorytet. /splash.bmp pierwszy, bo to udokumentowana nazwa
-  // pliku wgranego na urzadzenie - kazda nieudana proba to odczyt flasha
-  // (skok pradu = chwilowe przygaszenie podswietlenia).
-  static const char *splashCandidates[] = {
-    "/splash.bmp",
-    "/splash_16bit.bmp",
-    "/splash16.bmp",
-    "/splash.png",
-    "/splash.jpg",
-    "/splash.jpeg",
-    "/icon50/splash.bmp",
-    "/boot.bmp",
-    "/boot.png",
-    "/logo.bmp",
-    "/logo.png",
-    "/start.bmp",
-    "/start.png",
-  };
-
-  bool imgLoaded = false;
-  if (littleFsReady) {
-    for (const char *cand : splashCandidates) {
-      if (!LittleFS.exists(cand)) continue;
-      if (drawImageFromFS(cand)) {
-        imgLoaded = true;
-        Serial.printf("[Splash] Zaladowano ekran startowy: %s\n", cand);
-        break;
-      }
-      Serial.printf("[Splash] Plik %s istnieje, ale dekodowanie nie udalo sie\n", cand);
-    }
-  }
-
-  splashPathLoaded = imgLoaded;
-
-  if (!imgLoaded) {
-    Serial.println("[Splash] Nie znaleziono obrazu startowego - czarny ekran");
-    tft.fillScreen(TFT_BLACK);
-  }
-
-  // Tekst "Kliknij aby kontynuowac"
-  tft.setTextSize(1);
-  tft.setTextColor(TFT_LIGHTGREY);
-  tft.setCursor(centerX - 80, 310);
-  tft.print("Kliknij ekran aby kontynuowac...");
-}
 
 // Aktualizuj wyĂ„Ä…Ă˘â‚¬Ĺźwietlacz z aktualnym adresem IP
 void updateTFT_IP() {
@@ -3876,6 +4469,16 @@ void drawScreen(ScreenType screenNum) {
     return;
   }
 
+  if (touchAutoCalActive) {
+    drawAutoCalLayout();
+    return;
+  }
+
+  if (touchTestActive) {
+    drawTouchTestLayout();
+    return;
+  }
+
   if (uiTaskHandle != nullptr && xTaskGetCurrentTaskHandle() != uiTaskHandle) {
     requestUiScreenRedraw((uint8_t)screenNum);
     return;
@@ -3905,6 +4508,10 @@ void drawScreen(ScreenType screenNum) {
   if (aprsAlertScreenActive || weatherAlertScreenActive) {
     return;
   }
+  if (aprsMsgHistoryActive) {
+    // Historia jest modalna (jak popup) - nie nadpisuj jej ekranem bazowym.
+    return;
+  }
   
   tft.fillScreen(TFT_BLACK);
 
@@ -3924,7 +4531,11 @@ void drawScreen(ScreenType screenNum) {
       case SCREEN_DX_CLUSTER:       uiHeader("DXSPOTS.com", true); break;
       case SCREEN_POTA_CLUSTER:     uiHeader("POTA.app", true); break;
       case SCREEN_HAMALERT_CLUSTER: uiHeader("HAMALERT.org", true); break;
-      case SCREEN_APRS_IS:          uiHeader("APRS-IS", true); break;
+      case SCREEN_APRS_IS:
+        // fix63: przy wlaczonym monitorze TNC2 naglowek nazywa ekran APRS-TNC2
+        // (widok to tabela APRS z kolumna KOMENTARZ, styl DX spots).
+        uiHeader(aprsTnc2MonitorEnabled ? "APRS-TNC2" : "APRS-IS", true);
+        break;
       case SCREEN_WEATHER_DSP:      uiHeader(tr(TR_WEATHER), true); break;
       case SCREEN_WEATHER_FORECAST: uiHeader(trStr("Prognoza pogody","Weather forecast","Wettervorhersage","Previsions meteo","Pronostico","Prognoz pogody"), true); break;
       case SCREEN_SUN_SPOTS:        uiHeader(trStr("PROPAGACJA","PROPAGATION","AUSBREITUNG","PROPAGATION","PROPAGACION","RASPROSTRANENIE"), false); break;
@@ -3932,6 +4543,9 @@ void drawScreen(ScreenType screenNum) {
       case SCREEN_SYSTEM_INFO:      uiHeader("SYSTEM INFO", true); break;
       case SCREEN_STATION:          uiHeader(trStr("STACJA","STATION INFO","STATION","STATION","ESTACION","STANTSIYA"), false); break;
       case SCREEN_HAM_LOGGER:       uiHeader("ESP32 HAM LOGGER", false); break;
+      case SCREEN_WARUNKI:          uiHeader("WARUNKI PROPAGACJI", false); break;
+      case SCREEN_GRAYLINE:         uiHeader("SŁOŃCE / GRAY LINE", false); break;
+      case SCREEN_MOON:             uiHeader("KSIĘŻYC / EME", false); break;
       default: break;
     }
   }
@@ -3991,6 +4605,15 @@ void drawScreen(ScreenType screenNum) {
       sondeDetailActive = false;
       drawRadiosondyScreen();
       break;
+    case SCREEN_WARUNKI:
+      drawWarunki();
+      break;
+    case SCREEN_GRAYLINE:
+      drawGrayLine();
+      break;
+    case SCREEN_MOON:
+      drawMoon();
+      break;
     case SCREEN_OFF:
     default:
       drawHamClock();
@@ -4002,6 +4625,7 @@ void drawScreen(ScreenType screenNum) {
   if (!issFullBleed && screenNum != SCREEN_OFF && !hamClockScreen) {
     uiFooter();
   }
+  if (kpAlertActive) drawKpToast();
 }
 
 // Ekran 1: Startowy - Info
@@ -4069,7 +4693,7 @@ const int MATRIX_COL_SPACING = 7;
 const int numDrops = SCREEN10_WIDTH / MATRIX_COL_SPACING; // Tyle kolumn, ile siÄ™ mieĹ›ci
 const char MATRIX_HEAD_TEXT[] = "ESP32   HAM   CLOCK   by   SP3KON";
 const int MATRIX_HEAD_TEXT_LEN = (int)(sizeof(MATRIX_HEAD_TEXT) - 1);
-MatrixDrop drops[numDrops];
+MatrixDrop *drops = nullptr;   // bufor MatrixDrop w PSRAM (fallback DRAM) - patrz matrixEnsureDrops()
 bool matrixInitialized = false;
 
 static inline char getMatrixHeadCharForColumn(int columnIdx) {
@@ -4222,6 +4846,9 @@ String getTimezoneTimeString(const char *fmt, size_t bufSize) {
     return "--:--";
   }
   char timeBuffer[16];
+  if (bufSize == 0 || bufSize > sizeof(timeBuffer)) {
+    bufSize = sizeof(timeBuffer);
+  }
   strftime(timeBuffer, bufSize, fmt, &timeinfo);
   return String(timeBuffer);
 }
@@ -4529,109 +5156,109 @@ String getPolishNameDay() {
   // Tablica imienin dla kaĹĽdego dnia roku (miesiÄ…c 0-11, dzieĹ„ 1-31)
   // StyczeĹ„
   static const char* nameDays[12][31] = {
-    {"Mieszko, MieczysĹ‚aw", "Izydor, Grzegorz", "Danuta, Genowefa", "Angelika, Aniela", "Edward, Szymon",
+    {"Mieszko, Mieczysław", "Izydor, Grzegorz", "Danuta, Genowefa", "Angelika, Aniela", "Edward, Szymon",
      "Kacper, Melchior, Baltazar", "Lucjan, Julian", "Seweryn, Marcin", "Marcelina, Julianna", "Danuta, Piotr",
-     "Agata, MaĹ‚gorzata", "Arkadiusz, Benedykt", "BogumiĹ‚a, Wojciech", "Feliks, Nina", "PaweĹ‚, Arnold",
-     "Marcel, WĹ‚odzimierz", "Antoni, Jan", "MaĹ‚gorzata, Piotr", "Henryk, Marta", "Fabian, Sebastian",
-     "Agnieszka, JarosĹ‚aw", "Anastazy, Wincenty", "Ildefons, Rajmund", "Felicja, Tymoteusz", "PaweĹ‚, MichaĹ‚",
-     "Paula, Wanda", "Aniela, Jerzy", "Walery, Karol", "Franciszek, JĂłzef", "Maciej, Martyna",
+     "Agata, Małgorzata", "Arkadiusz, Benedykt", "Bogumiła, Wojciech", "Feliks, Nina", "Paweł, Arnold",
+     "Marcel, Włodzimierz", "Antoni, Jan", "Małgorzata, Piotr", "Henryk, Marta", "Fabian, Sebastian",
+     "Agnieszka, Jarosław", "Anastazy, Wincenty", "Ildefons, Rajmund", "Felicja, Tymoteusz", "Paweł, Michał",
+     "Paula, Wanda", "Aniela, Jerzy", "Walery, Karol", "Franciszek, Józef", "Maciej, Martyna",
      "Joanna, Marceli"
     },
     // Luty
-    {"Brygida, Ignacy", "Maria, MirosĹ‚aw", "BĹ‚aĹĽej, Oskar", "Andrzej, JĂłzef", "Agata, Jakub",
-     "Dorota, PaweĹ‚", "Ryszard, Teodor", "Hieronim, Sebastian", "Apolonia, Cyryl", "Elwira, Scholastyka",
-     "Lucjan, Olgierd", "Eulalia, RadosĹ‚aw", "Grzegorz, Leszek", "Krystyna, Liliana", "Jowita, Faustyn",
+    {"Brygida, Ignacy", "Maria, Mirosław", "Błażej, Oskar", "Andrzej, Józef", "Agata, Jakub",
+     "Dorota, Paweł", "Ryszard, Teodor", "Hieronim, Sebastian", "Apolonia, Cyryl", "Elwira, Scholastyka",
+     "Lucjan, Olgierd", "Eulalia, Radosław", "Grzegorz, Leszek", "Krystyna, Liliana", "Jowita, Faustyn",
      "Danuta, Juliana", "Aleksy, Zbigniew", "Szymon, Konstancja", "Arnold, Konrad", "Leon, Ludomir",
-     "Eleonora, Feliks", "Marta, MaĹ‚gorzata", "Roman, Damian", "Maciej, Marek", "Cezary, Donat",
-     "MichaĹ‚, Tytus", "Aleksander, Gabriel", "Antoni, Romuald", "Baltazar, Kochany", "Marta, Geralda"
+     "Eleonora, Feliks", "Marta, Małgorzata", "Roman, Damian", "Maciej, Marek", "Cezary, Donat",
+     "Michał, Tytus", "Aleksander, Gabriel", "Antoni, Romuald", "Baltazar, Kochany", "Marta, Geralda"
     },
     // Marzec
     {"Albina, Antonina", "Helena, Halszka", "Tomasz, Maryna", "Lucja, Kazimierz", "Adrian, Adriana",
-     "RĂłĹĽa, Eugeniusz", "Tomasz, Felicyta", "Beatrycze, Wincenty", "Franciszka, Brunon", "Cyprian, Aleksander",
-     "Ludwik, Konstantyn", "Grzegorz, Alojzy", "BoĹĽena, Patrycja", "Matylda, Lazarz", "Longin, Klemens",
-     "Izabela, Oktawia", "Patryk, Zbigniew", "Cyryl, Edward", "JĂłzef, Bogdan", "Klaudia, Eufemia",
-     "Lubomir, Benedykt", "Katarzyna, BogusĹ‚aw", "Pelagia, Oktawian", "Gabriel, Marek", "Mariola, WiÄ™nczysĹ‚aw",
+     "Róża, Eugeniusz", "Tomasz, Felicyta", "Beatrycze, Wincenty", "Franciszka, Brunon", "Cyprian, Aleksander",
+     "Ludwik, Konstantyn", "Grzegorz, Alojzy", "Bożena, Patrycja", "Matylda, Lazarz", "Longin, Klemens",
+     "Izabela, Oktawia", "Patryk, Zbigniew", "Cyryl, Edward", "Józef, Bogdan", "Klaudia, Eufemia",
+     "Lubomir, Benedykt", "Katarzyna, Bogusław", "Pelagia, Oktawian", "Gabriel, Marek", "Mariola, Więnczysław",
      "Teodor, Olga", "Ernest, Lidia", "Aniela, Sykstus", "Wiktoryna, Jan", "Amelia, Dobromierz",
      "Beniamin, Leon"
     },
-    // KwiecieĹ„
-    {"GraĹĽyna, Teodor", "WĹ‚adysĹ‚aw, Franciszek", "Ryszard, Pankracy", "Izydor, Wojciech", "Katarzyna, Irena",
-     "Izabela, Wilhelm", "Rufin, Celestyn", "Juliusz, Dionizy", "Maria, Dymitr", "MichaĹ‚, Makary",
-     "Filip, Leon", "Juliusz, LubosĹ‚aw", "PrzemysĹ‚aw, Hermenegild", "Berenika, Tiburcy", "Wiktoryn, Anastazja",
-     "Ksenia, Erwin", "Aniceta, Robert", "Alicja, BogusĹ‚aw", "Waleriana, Tytus", "CzesĹ‚aw, Agnieszka",
-     "Anselm, JarosĹ‚aw", "Kaja, Leon", "Jerzy, Wojciech", "Grzegorz, PaweĹ‚", "Erwina, Marek",
+    // Kwiecień
+    {"Grażyna, Teodor", "Władysław, Franciszek", "Ryszard, Pankracy", "Izydor, Wojciech", "Katarzyna, Irena",
+     "Izabela, Wilhelm", "Rufin, Celestyn", "Juliusz, Dionizy", "Maria, Dymitr", "Michał, Makary",
+     "Filip, Leon", "Juliusz, Lubosław", "Przemysław, Hermenegild", "Berenika, Tiburcy", "Wiktoryn, Anastazja",
+     "Ksenia, Erwin", "Aniceta, Robert", "Alicja, Bogusław", "Waleriana, Tytus", "Czesław, Agnieszka",
+     "Anselm, Jarosław", "Kaja, Leon", "Jerzy, Wojciech", "Grzegorz, Paweł", "Erwina, Marek",
      "Marzena, Klaudiusz", "Zygmunt, Florian", "Piotr, Waleria", "Rita, Bogna", "Katarzyna, Marian",
-     "Lidia, TrzebomysĹ‚"
+     "Lidia, Trzebomysł"
     },
     // Maj
-    {"JĂłzef, Jeremiasz", "Zygmunt, Anatolia", "Maria, Mariola", "Monika, Florian", "WĹ‚odzimierz, Iryda",
-     "Judyta, Filip", "Benedykt, Gizela", "StanisĹ‚aw, Lizbona",     "Ĺukasz, BoĹĽena", "Antonin, Izydor",
+    {"Józef, Jeremiasz", "Zygmunt, Anatolia", "Maria, Mariola", "Monika, Florian", "Włodzimierz, Iryda",
+     "Judyta, Filip", "Benedykt, Gizela", "Stanisław, Lizbona",     "Łukasz, Bożena", "Antonin, Izydor",
      "Iga, Maja", "Joanna, Pankracy", "Glora, Roberta", "Maciej, Bonifacy", "Zofia, Izydora",
-     "JÄ™drzej, JÄ™drzej", "Brunon, SĹ‚awomir", "Aleksandra, Eryk", "Iwa, Piotr", "Bernard, Aleksandra",
-     "Jerzy, Jan", "Wiktoria, Julia", "Emilia, MichaĹ‚", "Joanna, Zuzanna", "Grzegorz, MaĹ‚gorzata",
-     "Filip, Paulina", "Augustyn, Julian", "Jaromir, Justyna", "Magdalena, ZdisĹ‚awa", "Ferdynand, Karolina",
+     "Jędrzej, Jędrzej", "Brunon, Sławomir", "Aleksandra, Eryk", "Iwa, Piotr", "Bernard, Aleksandra",
+     "Jerzy, Jan", "Wiktoria, Julia", "Emilia, Michał", "Joanna, Zuzanna", "Grzegorz, Małgorzata",
+     "Filip, Paulina", "Augustyn, Julian", "Jaromir, Justyna", "Magdalena, Zdisława", "Ferdynand, Karolina",
      "Aniela, Petronela"
     },
     // Czerwiec
     {"Justyn, Konrad", "Erazm, Marzenna", "Leszek, Tamara", "Katarzyna, Franciszek", "Walter, Bonifacy",
-     "Natalia, Saba", "Antoni, Robert", "Maksym, Seweryn", "Feliks, Pelagia", "Bogdan, MaĹ‚gorzata",
-     "Barnaba, RadomiĹ‚", "Janina, Jan", "Antoni, Lucylla", "Eliza, Walenty", "Witold, Jolanta",
-     "Alina, Benon", "Albert, Ignacy", "Marek, ElĹĽbieta", "Gerwazy, Protazy", "Dina, Bogna",
-     "Alicja, Alojzy", "Paulina, Tomasz", "Wanda, Zenon", "Jan, Danuta", "WĹ‚adysĹ‚aw, Dorota",
-     "Piotr, PaweĹ‚", "Maryla, WĹ‚adysĹ‚awa", "Leon, Ireneusz", "Piotr, PaweĹ‚", "Emilia, Lucyna",
+     "Natalia, Saba", "Antoni, Robert", "Maksym, Seweryn", "Feliks, Pelagia", "Bogdan, Małgorzata",
+     "Barnaba, Radomił", "Janina, Jan", "Antoni, Lucylla", "Eliza, Walenty", "Witold, Jolanta",
+     "Alina, Benon", "Albert, Ignacy", "Marek, Elżbieta", "Gerwazy, Protazy", "Dina, Bogna",
+     "Alicja, Alojzy", "Paulina, Tomasz", "Wanda, Zenon", "Jan, Danuta", "Władysław, Dorota",
+     "Piotr, Paweł", "Maryla, Władysława", "Leon, Ireneusz", "Piotr, Paweł", "Emilia, Lucyna",
      "Oktawia, Oktawian"
     },
     // Lipiec
-    {"Halina, Marian", "Jagoda, Maria", "Anatol, Tomasz", "ElĹĽbieta, Odon", "Antoni, Maria",
-     "Dominika, Gotard", "Cyryl, Metody", "Edgar, ElĹĽbieta", "Ĺucjan, Weronika", "Sylwia, Witalis",
+    {"Halina, Marian", "Jagoda, Maria", "Anatol, Tomasz", "Elżbieta, Odon", "Antoni, Maria",
+     "Dominika, Gotard", "Cyryl, Metody", "Edgar, Elżbieta", "Łucjan, Weronika", "Sylwia, Witalis",
      "Olga, Kalina", "Jan, Brunon", "Henryk, Kinga", "Bonawentura, Kamil", "Dawid, Henryk",
-     "Eustachy, Maria", "Aneta, Bogdan", "Emil, Erwin", "Wincenty, WodzisĹ‚aw", "CzesĹ‚aw, Eliasz",
-     "Piotr, Wiktor", "Magdalena, WĹ‚adysĹ‚awa", "Ilona, Stefan", "Kinga, Krystyna", "Walentyna, Krzysztof",
-     "Anna, MirosĹ‚awa", "Aurelia, Malwina", "Lilia, Innocenty", "Olaf, Marta", "Julita, LudmiĹ‚a",
+     "Eustachy, Maria", "Aneta, Bogdan", "Emil, Erwin", "Wincenty, Wodzisław", "Czesław, Eliasz",
+     "Piotr, Wiktor", "Magdalena, Władysława", "Ilona, Stefan", "Kinga, Krystyna", "Walentyna, Krzysztof",
+     "Anna, Mirosława", "Aurelia, Malwina", "Lilia, Innocenty", "Olaf, Marta", "Julita, Ludmiła",
      "Ignacy, Lubomir"
     },
-    // SierpieĹ„
+    // Sierpień
     {"Nadzieja, Piotr", "Karina, Gustaw", "Lidia, Nikodem", "Dominik, Protus", "Emil, Karol",
-     "SĹ‚awomir, Jan", "Kajetan, Albert", "Cyprian, Emiliana", "Roman, Ryszard", "Borys, Wawrzyniec",
+     "Sławomir, Jan", "Kajetan, Albert", "Cyprian, Emiliana", "Roman, Ryszard", "Borys, Wawrzyniec",
      "Klara, Zuzanna", "Lech, Euzebiusz", "Hildegarda, Diana", "Alfred, Euzebiusz", "Maria, Napoleon",
-     "Roch, Stefan", "Anita, Eliza", "Klara, Helena",     "Jan, BolesĹ‚aw", "Bernard, Samuel",
-     "Joanna, Franciszek", "Maria, Cezary", "RĂłĹĽa, Apolinary", "Jerzy, Bartosz", "Luiza, Ludwik",
-     "Maria, Zefiryn", "JĂłzef, Klaudiusz", "Patrycja, Wyszomir", "Beata, Jan", "RĂłĹĽa, SzczÄ™sny",
+     "Roch, Stefan", "Anita, Eliza", "Klara, Helena",     "Jan, Bolesław", "Bernard, Samuel",
+     "Joanna, Franciszek", "Maria, Cezary", "Róża, Apolinary", "Jerzy, Bartosz", "Luiza, Ludwik",
+     "Maria, Zefiryn", "Józef, Klaudiusz", "Patrycja, Wyszomir", "Beata, Jan", "Róża, Szczęsny",
      "Ramona, Rajmund"
     },
-    // WrzesieĹ„
-    {"Ida, BronisĹ‚aw", "Stefan, Wilhelm", "Grzegorz, Izabela", "Ida, Julian", "Dorota, Wawrzyniec",
-     "Beata, Eugeniusz", "Regina, Melchior", "Mariam, Adriana", "Piotr, Sergiusz", "ElĹĽbieta, Gordian",
+    // Wrzesień
+    {"Ida, Bronisław", "Stefan, Wilhelm", "Grzegorz, Izabela", "Ida, Julian", "Dorota, Wawrzyniec",
+     "Beata, Eugeniusz", "Regina, Melchior", "Mariam, Adriana", "Piotr, Sergiusz", "Elżbieta, Gordian",
      "Jacek, Protus", "Gwido, Maria", "Eugenia, Aureliusz", "Bernard, Roksana", "Albin, Nikodem",
-     "Edyta, Kornel", "Franciszek, Hildegarda", "Irma, StanisĹ‚aw", "Jan, Konstancja", "Filipina, Eustachy",
-     "Jonasz, Mateusz", "Tomasz, Maurycy", "Tekla, BogusĹ‚aw", "Gerard, Herman", "Aurelia, LadysĹ‚aw",
-     "WĹ‚adysĹ‚aw, Ewa", "Damian, Kosma", "WacĹ‚aw, Laurencjusz", "MichaĹ‚, RafaĹ‚, Gabriela", "Hieronim, Remigiusz"
+     "Edyta, Kornel", "Franciszek, Hildegarda", "Irma, Stanisław", "Jan, Konstancja", "Filipina, Eustachy",
+     "Jonasz, Mateusz", "Tomasz, Maurycy", "Tekla, Bogusław", "Gerard, Herman", "Aurelia, Ladysław",
+     "Władysław, Ewa", "Damian, Kosma", "Wacław, Laurencjusz", "Michał, Rafał, Gabriela", "Hieronim, Remigiusz"
     },
-    // PaĹşdziernik
+    // Październik
     {"Danuta, Remigiusz", "Teofil, Dionizy", "Teresa, Heliodor", "Edwin, Franciszek", "Igor, Placyd",
      "Artur, Brunon", "Maria, Marek", "Pelagia, Brygida", "Arnold, Dionizy", "Paulina, Franciszek",
-     "Emil, Aldona", "Maksymilian, Eustachy", "Edward, Gerald", "Ĺukasz, Manfred", "Teresa, Jadwiga",
-     "Gall, Florian", "Ignacy, Rudolfa", "Ĺukasz, Julian", "Ziemowit, Jadwiga", "Irena, Jan",
-     "Urszula, Hilaria", "Filip, Marek", "Marlena, Seweryn", "RafaĹ‚, Marcin", "Beata, Daria",
-     "Ĺucjan, Ewaryst", "Iwona, Sabina", "Szymon, Juda", "Euzebia, Wioletta", "Zenobia, PrzemysĹ‚aw",
+     "Emil, Aldona", "Maksymilian, Eustachy", "Edward, Gerald", "Łukasz, Manfred", "Teresa, Jadwiga",
+     "Gall, Florian", "Ignacy, Rudolfa", "Łukasz, Julian", "Ziemowit, Jadwiga", "Irena, Jan",
+     "Urszula, Hilaria", "Filip, Marek", "Marlena, Seweryn", "Rafał, Marcin", "Beata, Daria",
+     "Łucjan, Ewaryst", "Iwona, Sabina", "Szymon, Juda", "Euzebia, Wioletta", "Zenobia, Przemysław",
      "Urbain, Saturnin"
     },
     // Listopad
-    {"Seweryn, Wiktoryna", "Bohdan, BoĹĽydar", "Sylwia, Marcin", "Karol, Wiktor", "ElĹĽbieta, Zachariasz",
+    {"Seweryn, Wiktoryna", "Bohdan, Bożydar", "Sylwia, Marcin", "Karol, Wiktor", "Elżbieta, Zachariasz",
      "Feliks, Leonard", "Antoni, Ernest", "Seweryn, Bogdan", "Aleksander, Ludwik", "Lena, Marcin",
-     "SzczÄ™sny, Leon", "Marcin, Witold", "MikoĹ‚aj, StanisĹ‚aw", "Emilian, Wawrzyniec", "Albert, Leopold",
-     "Gertruda, Edmund", "Grzegorz, Salomea", "Klaudyna, Karolina", "ElĹĽbieta, Seweryn", "Anatol, RafaĹ‚",
+     "Szczęsny, Leon", "Marcin, Witold", "Mikołaj, Stanisław", "Emilian, Wawrzyniec", "Albert, Leopold",
+     "Gertruda, Edmund", "Grzegorz, Salomea", "Klaudyna, Karolina", "Elżbieta, Seweryn", "Anatol, Rafał",
      "Albertina, Janusz", "Cecylia, Felicyta", "Adela, Klemens", "Flora, Emma", "Katarzyna, Erazm",
-     "Delfina, Sylwester", "Wirgiliusz, Walery", "Jakub, ZdzisĹ‚aw", "Fryderyk, Zygmunt", "Andrzej, Seweryn",
+     "Delfina, Sylwester", "Wirgiliusz, Walery", "Jakub, Zdzisław", "Fryderyk, Zygmunt", "Andrzej, Seweryn",
      ""
     },
-    // GrudzieĹ„
+    // Grudzień
     {"Eligiusz, Natalia", "Bibiana, Balbina", "Franciszek, Ksawery", "Barbara, Krystian", "Norbert, Wawrzyniec",
-     "Jadwiga, Jan", "Marcin, AmbroĹĽy", "Maria, ĹšwiÄ™tosĹ‚awa", "WiesĹ‚aw, Leokadia", "Daniel, Bogdan",
-     "Damaszek, Waldemar", "Dagmara, Aleksandra", "Ĺucja, Otylia", "Alfred, Izydor", "Nina, Celina",
-     "Albina, Olimpia", "Lazarz, Florian", "Gracjan, BogusĹ‚aw", "MichaĹ‚, Dariusz", "BogumiĹ‚a, Dominik",
-     "TomisĹ‚aw, Honorata", "Zenon, Honorata", "Wiktor, Seweryn", "Ewa, Adam", "Anastazja, Eugenia",
-     "Dionizy, Szczepan", "Jan, Zenobiusz", "Teofila, GodzisĹ‚aw", "Marta, Tomasz", "Rainer, Eugeniusz",
+     "Jadwiga, Jan", "Marcin, Ambroży", "Maria, Świętosława", "Wiesław, Leokadia", "Daniel, Bogdan",
+     "Damaszek, Waldemar", "Dagmara, Aleksandra", "Łucja, Otylia", "Alfred, Izydor", "Nina, Celina",
+     "Albina, Olimpia", "Lazarz, Florian", "Gracjan, Bogusław", "Michał, Dariusz", "Bogumiła, Dominik",
+     "Tomisław, Honorata", "Zenon, Honorata", "Wiktor, Seweryn", "Ewa, Adam", "Anastazja, Eugenia",
+     "Dionizy, Szczepan", "Jan, Zenobiusz", "Teofila, Godzisław", "Marta, Tomasz", "Rainer, Eugeniusz",
      "Sylwester, Melania"
     }
   };
@@ -4670,10 +5297,12 @@ void drawDateLine(const String &dateText) {
 // x, y - pozycja lewego gĂłrnego rogu
 // strength - siĹ‚a sygnaĹ‚u 0-4 (0=brak, 4=max)
 // Mapowanie RSSI -> liczba belek (0-4). Jedno zrodlo prawdy dla wskazan WiFi
-// (paski w naglowku + ekran monitora), zeby prog nie rozjechaly sie miedzy
+// (paski w naglowku + ekran monitora), zeby progi nie rozjechaly sie miedzy
 // miejscami. Pulsowanie co 5 s wymusza odswiezenie, bo RSSI jest ustalane
 // dopiero po polaczeniu - bez tego pierwszy rysunek naglowka zostawal z 0 belek.
-static int rssiToBars(int rssi) {
+// Surowy RSSI potrafi skakac o kilka dB miedzy sekundami, dlatego liczba belek
+// idzie przez EMA + histereze w getFilteredWifiBars() ponizej.
+static int rawRssiToBars(int rssi) {
   if (rssi > -55) return 4;
   if (rssi > -67) return 3;
   if (rssi > -78) return 2;
@@ -4681,19 +5310,51 @@ static int rssiToBars(int rssi) {
   return 0;
 }
 
+// Wygladzony RSSI (krok EMA) + histereza 3 dB: belka przeskakuje tylko przy
+// realnej zmianie sygnalu, a nie przy oscylacji wokol progu. Wynik 0-4.
+static int getFilteredWifiBars() {
+  if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
+    wifiRssiInit = false;
+    return 0;
+  }
+  int rssi = WiFi.RSSI();
+  // RSSI==0 tuz po polaczeniu = brak danych z radia; pokaz minimum zamiast
+  // "brak zasiegu", zeby ikona nie klamala przy dobrym sygnale.
+  if (rssi == 0) return 1;
+  if (!wifiRssiInit) {
+    wifiRssiFiltered = (float)rssi;
+    wifiRssiInit = true;
+  } else {
+    wifiRssiFiltered = wifiRssiFiltered * 0.7f + (float)rssi * 0.3f;
+  }
+  int bars = rawRssiToBars((int)(wifiRssiFiltered + 0.5f));
+  // Histereza: wokol granicy progu pasek nie przeskakuje w te i z powrotem.
+  // Nowy poziom jest akceptowany dopiero, gdy wygladzony RSSI przesunie sie
+  // o 3 dB w glab nowego progu - inaczej zostaje poprzednia liczba belek.
+  static int lastBars = -1;
+  if (lastBars == bars) {
+    return bars;
+  }
+  if (lastBars >= 0) {
+    int newThr = 0;
+    if (bars >= 1) newThr = -88;
+    if (bars >= 2) newThr = -78;
+    if (bars >= 3) newThr = -67;
+    if (bars >= 4) newThr = -55;
+    if (wifiRssiFiltered < newThr + 3.0f) {
+      return lastBars;
+    }
+  }
+  lastBars = bars;
+  return bars;
+}
+
 void drawWifiSignalBars(int x, int y, int strength = -1, uint16_t bg = TFT_BLACK) {
   // Wyczysc obszar paskow kolorem tla naglowka - bez tego pusta belka
   // (drawRect) zostawialaby slad po poprzednim, mocniejszym sygnale.
   tft.fillRect(x, y, 30, 16, bg);
   if (strength < 0) {
-    if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
-      strength = 0;
-    } else {
-      int rssi = WiFi.RSSI();
-      // RSSI==0 tuz po polaczeniu = brak danych z radia; pokaz minimum zamiast
-      // "brak zasiegu", zeby ikona nie klamala przy dobrym sygnale.
-      strength = (rssi == 0) ? 1 : rssiToBars(rssi);
-    }
+    strength = getFilteredWifiBars();
   }
 
   uint16_t bar1Color = TFT_RED;
@@ -4725,8 +5386,8 @@ void drawWifiSignalBars(int x, int y, int strength = -1, uint16_t bg = TFT_BLACK
 // po polaczeniu. Rysuje w tej samej pozycji i z tym samym tlem co naglowek.
 void drawWifiBarsQuickUpdate() {
   if (!tftInitialized) return;
-  if (inMenu || aprsAlertScreenActive || gpsScreenActive) return;
-  if (brightnessMenuActive || screenSaverMenuActive || alarmMenuActive) return;
+  if (inMenu || aprsAlertScreenActive || weatherAlertScreenActive || gpsScreenActive) return;
+  if (brightnessMenuActive || screenSaverMenuActive || alarmMenuActive || batteryCalMenuActive) return;
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return;  // brak polaczenia -> zostaw
 
   bool clockScreen = (currentScreen == SCREEN_HAM_CLOCK);
@@ -4771,8 +5432,16 @@ static void drawGpsSatGlyph(int x, int y, uint16_t ink, uint16_t bg) {
 }
 
 // Kolorystyka statusu: zielony = fix, bursztynowy = szuka, szary = brak danych.
+// Progi zgodne z gpsUpdate()/gpsWatchdog(): "brak" dopiero po 10 s ciszy (bylo
+// 5 s - krotka blokada loop() przez HTTPS wystarczala, zeby ikona zrobila sie
+// szara, mimo ze modul pracowal normalnie).
 static uint8_t gpsIconState() {
-  if (gpsSentenceCount == 0 || (millis() - gpsLastSentenceMs) > 5000UL) return 0;  // brak modulu
+  if (gpsSentenceCount == 0) {
+    // ZERO ramek od startu: pokazuj "szuka" (bursztyn), dopoki watchdog nie
+    // zrestartuje UART - szara ikona sugerowala, ze modulu nie ma wcale.
+    return (millis() - gpsUartStartMs) > 20000UL ? 0 : 1;
+  }
+  if ((millis() - gpsLastSentenceMs) > 10000UL) return 0;  // modul milczy
   if (!gpsFix) return 1;  // widzi satelity, brak fixu
   return 2;               // fix OK
 }
@@ -4799,7 +5468,7 @@ static void drawGpsIconInHeader(bool classic) {
 static void refreshGpsIconIfChanged() {
   if (!tftInitialized || !gpsEnabled) return;
   if (currentScreen != SCREEN_HAM_CLOCK) return;
-  if (inMenu || brightnessMenuActive || screenSaverMenuActive || alarmMenuActive) return;
+  if (inMenu || brightnessMenuActive || screenSaverMenuActive || alarmMenuActive || batteryCalMenuActive || weatherAlertScreenActive) return;
   uint8_t st = gpsIconState();
   if (st == gpsIconLastState) return;
   drawGpsIconInHeader(uiStyleClassic());
@@ -4841,13 +5510,14 @@ void drawBatteryQuickUpdate(bool skipScreenCheck = false) {
   if (!tftInitialized) return;
   if (inMenu) return;  // Naglowki menu nie maja ikony baterii
   if (!skipScreenCheck && currentScreen != SCREEN_HAM_CLOCK) return;
-  if (brightnessMenuActive || screenSaverMenuActive || alarmMenuActive) return;  // Nie rysuj podczas menu
+  if (brightnessMenuActive || screenSaverMenuActive || alarmMenuActive || batteryCalMenuActive) return;  // Nie rysuj podczas menu
+  if (weatherAlertScreenActive) return;  // fix43: pelnoekranowy alert nie ma naglowka
 
   // Brak akumulatora/dzielnika = brak pomiaru; naglowek nie rysuje ikony.
   if (batteryVoltage <= 0.1f || batteryVoltage > 5.0f) return;
   // Ta sama pozycja, w ktorej naglowek rysuje ikone baterii (20x10, obudowa
   // o 2 px w dol od y). Zegar: drawBatteryIcon(screenW-82, 8); inne ekrany:
-  // uiHeader -> drawBatteryIcon(408, 1); splash -> prawy gorny rog, tlo czarne.
+  // uiHeader -> drawBatteryIcon(408, 1); ekran wylaczony -> prawy gorny rog.
   int screenW = tft.width();
   bool clockScreen = (currentScreen == SCREEN_HAM_CLOCK);
   int x = clockScreen ? (screenW - 82) : 408;
@@ -4858,13 +5528,13 @@ void drawBatteryQuickUpdate(bool skipScreenCheck = false) {
   if (clockScreen) {
     bg = uiStyleClassic() ? TFT_RADIO_ORANGE : 0x0000;
   } else if (currentScreen == SCREEN_OFF) {
-    bg = TFT_BLACK;  // ekran startowy (splash)
+    bg = TFT_BLACK;  // ekran wylaczony
   } else {
     bg = uiStyleClassic() ? TFT_RADIO_ORANGE : UI_COL_CARD;
   }
   const int bw = 20, bh = 10;
   // Odswiez cala ikone (idempotentnie z drawBatteryIcon) - dziala takze tam,
-  // gdzie naglowek nie zdazyl jej narysowac (splash).
+  // gdzie naglowek nie zdazyl jej narysowac.
   tft.fillRect(x + 2, y + 4, bw - 4, bh - 4, bg);
   tft.drawRect(x, y + 2, bw, bh, TFT_WHITE);
   tft.fillRect(x + bw, y + 4, 3, bh - 4, TFT_WHITE);
@@ -4927,12 +5597,15 @@ static void drawHeaderTime(uint16_t fg, uint16_t bg) {
   char timeBuffer[6];
   strftime(timeBuffer, 6, "%H:%M", &timeinfo);
   String timeStr = String(timeBuffer);
-  tft.setTextSize(2);
+  tft.setTextSize(1);
+  tft.setFreeFont(&FreeSansBold12pt7b);
+  tft.setTextDatum(MC_DATUM);
   tft.setTextColor(fg, bg);
-  int timeX = 10, timeY = 12;
-  tft.fillRect(timeX - 2, timeY - 2, tft.textWidth(timeStr) + 4, 20, bg);
-  tft.setCursor(timeX, timeY);
-  tft.print(timeStr);
+  int timeX = 36, timeY = 20;
+  tft.fillRect(4, 2, 76, 36, bg);
+  tft.drawString(timeStr, timeX, timeY);
+  tft.setTextDatum(TL_DATUM);
+  tft.setFreeFont();
 }
 
 // Naglowek w stylu starszej wersji (v1.4.3): pomaranczowa belka, logo
@@ -4952,18 +5625,21 @@ static void updateScreen1HeaderClassic() {
 
   String logoPart1 = "ESP32";
   String logoPart2 = "-HAM-CLOCK";
-  tft.setTextSize(2);
+  tft.setTextSize(1);
+  tft.setFreeFont(&FreeSansBold12pt7b);
+  tft.setTextDatum(MC_DATUM);
   int part1W = tft.textWidth(logoPart1);
   int part2W = tft.textWidth(logoPart2);
   int startX = (screenW - (part1W + part2W)) / 2;
-  int textY = 12;
-  tft.fillRect(startX - 6, textY - 3, part1W + 12, 22, TFT_BLACK);
+  int textY = 20;
+  // Plakietka "ESP32" - czarna, przez cala wysokosc naglowka.
+  tft.fillRect(startX - 8, 0, part1W + 16, headerH, TFT_BLACK);
   tft.setTextColor(TFT_RADIO_ORANGE, TFT_BLACK);
-  tft.setCursor(startX, textY);
-  tft.print(logoPart1);
+  tft.drawString(logoPart1, startX, textY);
   tft.setTextColor(TFT_BLACK, TFT_RADIO_ORANGE);
-  tft.setCursor(startX + part1W, textY);
-  tft.print(logoPart2);
+  tft.drawString(logoPart2, startX + part1W, textY);
+  tft.setTextDatum(TL_DATUM);
+  tft.setFreeFont();
 
   drawWifiSignalBars(screenW - 45, 8, -1, TFT_RADIO_ORANGE);
   drawBatteryIcon(screenW - 82, 8, -1, TFT_RADIO_ORANGE);
@@ -5002,7 +5678,7 @@ static const uint16_t HC_PANEL     = 0x10A2;  // ciemny grafit
 static const uint16_t HC_CYAN      = 0x07FF;  // blekit
 static const uint16_t HC_YELLOW    = 0xFFE0;  // zolty
 static const uint16_t HC_WHITE     = 0xFFFF;  // bialy
-static const uint16_t HC_TEXT      = 0xE73C;  // jasnoszary
+static const uint16_t HC_TEXT      = 0xFFFF;  // czysta biel (08.11.2026: bylo 0xE73C jasnoszary)
 static const uint16_t HC_BEZEL_LT  = 0x39E7;
 static const uint16_t HC_BEZEL_DK  = 0x18E3;
 static const uint16_t HC_GOLD      = 0xFEA0;
@@ -5078,34 +5754,6 @@ static void hamClockGlobeMarker(double lat, double lon, uint16_t col) {
   tft.fillCircle(x, y, 3, col);
 }
 
-// Wskazowki zegara + medalion srodka (bez tarczy) - do czestych aktualizacji.
-static void hamClockDrawHands(const struct tm &t) {
-  const int cx = HC_CLOCK_CX, cy = HC_CLOCK_CY, r = HC_CLOCK_R;
-  float hAng = ((t.tm_hour % 12) * 30 + t.tm_min * 0.5 - 90) * PI / 180.0f;
-  float mAng = (t.tm_min * 6 - 90) * PI / 180.0f;
-  float sAng = (t.tm_sec * 6 - 90) * PI / 180.0f;
-
-  int hx = cx + (int)(r * 0.50 * cosf(hAng));
-  int hy = cy + (int)(r * 0.50 * sinf(hAng));
-  tft.drawLine(cx, cy, hx, hy, HC_WHITE);
-  tft.drawLine(cx + 1, cy, hx + 1, hy, HC_WHITE);
-  tft.drawLine(cx, cy + 1, hx, hy + 1, HC_WHITE);
-
-  int mx = cx + (int)(r * 0.74 * cosf(mAng));
-  int my = cy + (int)(r * 0.74 * sinf(mAng));
-  tft.drawLine(cx, cy, mx, my, HC_CYAN);
-  tft.drawLine(cx + 1, cy, mx + 1, my, HC_CYAN);
-  tft.drawLine(cx, cy + 1, mx, my + 1, HC_CYAN);
-
-  int sx = cx + (int)(r * 0.88 * cosf(sAng));
-  int sy = cy + (int)(r * 0.88 * sinf(sAng));
-  tft.drawLine(cx, cy, sx, sy, HC_YELLOW);
-
-  tft.fillCircle(cx, cy, 6, HC_CYAN);
-  tft.fillCircle(cx, cy, 4, HC_BG);
-  tft.fillCircle(cx, cy, 2, HC_YELLOW);
-}
-
 // ===== Czcionki znaku i zegara (VLW) + cien/poswiata =====
 // Wybrana czcionka (clockFontIndex) jest ladowana z LittleFS do rysowania
 // znaku i duzego zegara. Wspolna funkcja obsluguje oba style ekranu.
@@ -5114,11 +5762,12 @@ static bool clockFontHasFile(uint8_t idx, bool forTime) {
   if (idx == 0 || idx > CLOCK_FONT_COUNT) return false;
   const char *p = forTime ? CLOCK_FONTS[idx].timeFile : CLOCK_FONTS[idx].callFile;
   if (!p || !littleFsReady || !LittleFS.exists(p)) return false;
-  // Metryki czcionki VLW to ~0,5 kB + kilka bajtow na glif (max ~1,7 kB). Prog
-  // 90 kB byl zbyt wysoki: gdy wolna sterta chwilowo spadla ponizej (np. gdy w
-  // loop() obslugiwane bylo zadanie HTTP), zegar na jedna sekunde rysowal sie
-  // czcionka domyslna. Wymagamy tylko realnego zapasu na ten maly przydzial.
-  return ESP.getFreeHeap() > 24000 && ESP.getMaxAllocHeap() > 4096;
+  // fix40: usuniety prog sterty (byly 90/24/8 kB). Kazde zadanie HTTP/TLS
+  // chwilowo zjada DRAM i zegar na sekunde przeskakiwal na czcionke domyslna,
+  // po czym wracal. O braku RAM decyduje teraz WYLACZNIE clockLoadFont() po
+  // glifach (gUnicode/gBitmap/gHeight) - rysuje czcionka wbudowana tylko gdy
+  // naprawde zabraknie ~4 kB na metryki.
+  return true;
 }
 
 // Podglad cache fontow VLW (definicja nizej, przy rysowaniu zegara).
@@ -5134,7 +5783,12 @@ static bool clockLoadFont(const String &name) {
   const uint8_t *cached = vlwFontCached(path.c_str());
   if (cached) tft.loadFont(cached);
   else tft.loadFont(name, LittleFS);
-  if (tft.fontLoaded && tft.gUnicode != nullptr) return true;
+  // fix40: wymagamy WSZYSTKICH tablic, nie tylko gUnicode - przy czesciowym
+  // braku RAM loadMetrics moglby zostawic komplet czesciowy i rysowac smieci.
+  if (tft.fontLoaded && tft.gUnicode != nullptr && tft.gBitmap != nullptr &&
+      tft.gHeight != nullptr && tft.gWidth != nullptr) {
+    return true;
+  }
   if (tft.fontLoaded) tft.unloadFont();
   return false;
 }
@@ -5173,7 +5827,8 @@ static void clockMonoInvalidate() { clockMonoGeneration++; }
 // faktycznie sie zmienily (czyszczenie + rysunek jednej cyfry). useCache=false
 // wymusza pelne rysowanie (podglad w menu, ktory ma wlasne tlo/pozycje).
 static int clockDrawMonospace(const char *text, int centerX, int y, uint16_t bg,
-                              bool useCache = true) {
+                              bool useCache = true, bool rainbow = false,
+                              bool gradient = false, bool skipBgClear = false) {
   int total = clockMonospaceWidth(text);
   int n = (int)strlen(text);
   if (n == 0 || total <= 0) return tft.textWidth(text);
@@ -5184,22 +5839,50 @@ static int clockDrawMonospace(const char *text, int centerX, int y, uint16_t bg,
   static char prevText[16] = "";
   static int prevFont = -1;
   static uint32_t prevGen = 0xFFFFFFFFu;
+  // Mix kolor/zmiana koloru: cache komorek trzyma tylko ZNAKI, wiec gdy kolory
+  // sie zmienia (mix co minute albo wybor w menu), komorki o niezmienionych
+  // znakach (godziny, minuty, dwukropki) zostalyby w starym kolorze. Pamietamy
+  // fg/bg i przy zmianie wymuszamy pelne przerysowanie.
+  static uint16_t prevFg = 0xFFFF;
+  static uint16_t prevBg = 0xFFFF;
+  // Tecza: odcien zmienia sie co RAINBOW_STEP_MS (5 s), a nie w kazdej sekundzie
+  // (poprzednio hue plynal z millis()/280 -> caly zegar migal, bo kazda cyfra
+  // miala inny kolor przy kazdym odswiezeniu). Przechowujemy tez poprzedni krok,
+  // zeby przy zwyklej zmianie sekundy NIE czyscic calego pasa (full=false) -
+  // przerysowuja sie tylko cyfry, ktore faktycznie sie zmienily.
+  static int prevRainbowStep = -1;
+  const int rainbowStep = (int)(millis() / 5000UL);
+  bool rainbowAdvanced = rainbow && (rainbowStep != prevRainbowStep);
 
   bool full;
-  if (useCache) {
+  if (useCache && !rainbow) {
     full = (prevGen != clockMonoGeneration) || (prevFont != (int)clockFontIndex) ||
-           (strlen(prevText) != (size_t)n);
+           (strlen(prevText) != (size_t)n) ||
+           (prevFg != (uint16_t)tft.textcolor) || (prevBg != (uint16_t)tft.textbgcolor);
+  } else {
+    // Tecza: pelne rysowanie tylko gdy zmienil sie krok koloru albo metryki
+    // ekranu/czcionki. Zwykla zmiana sekundy zostaje w trybie incrementalnym,
+    // dzieki czemu nie migocze cale tlo zegara.
+    full = rainbowAdvanced || (prevGen != clockMonoGeneration) ||
+           (prevFont != (int)clockFontIndex) || (strlen(prevText) != (size_t)n) ||
+           (prevFg != (uint16_t)tft.textcolor) || (prevBg != (uint16_t)tft.textbgcolor);
+    prevRainbowStep = rainbowStep;
+  }
+  if (useCache) {
     prevGen = clockMonoGeneration;
     prevFont = (int)clockFontIndex;
-  } else {
-    full = true;
+    prevFg = (uint16_t)tft.textcolor;
+    prevBg = (uint16_t)tft.textbgcolor;
   }
 
   tft.setTextDatum(TL_DATUM);
   tft.setTextPadding(0);
   // Przy pelnym rysowaniu (nowy ekran/kroj) wyczysc caly pas zegara, aby nie
   // zostaly resztki po szerszej czcionce. Tylko dla zegara (wlasne tlo ekranu).
-  if (full && useCache) {
+  // Przy samej zmianie koloru teczy (rainbowAdvanced) omijamy ten globalny
+  // clear - pojedyncze komorki i tak sa czyszczone w petli, a tlo pasa nie
+  // zmienilo sie, wiec zmiana koloru przebiega bez "bubbla" tla.
+  if (full && useCache && !rainbowAdvanced && !skipBgClear) {
     tft.fillRect(centerX - 200, y, 400, cellH, bg);
   }
 
@@ -5211,8 +5894,23 @@ static int clockDrawMonospace(const char *text, int centerX, int y, uint16_t bg,
       uint16_t idx = 0;
       int gw = 0;
       if (tft.getUnicodeIndex((uint8_t)ch, &idx)) gw = tft.gWidth[idx];
-      tft.fillRect(cx, y, cell, cellH, bg);
+      if (!skipBgClear || prevText[i] != ch) tft.fillRect(cx, y, cell, cellH, bg);
       char one[2] = {ch, '\0'};
+      if (rainbow) {
+        // Tecza: kazda cyfra w innym odcieniu (hue przesuwany co RAINBOW_STEP_MS
+        // o krok na znak), pelne nasycenie/jasnosc. Staly odcien w oknie kroku -
+        // brak migotania przy zmianie sekundy.
+        uint16_t col = hsv565((int)(rainbowStep + i * 34) % 256, 100, 100);
+        tft.setTextColor(col, bg);
+      } else if (gradient && n > 1) {
+        // Poziomy gradient jasnosci: pierwsza cyfra najjasniejsza, ostatnia
+        // przyciemniona (skala 1.0 -> 0.45). Staly odcien/tint bazowy.
+        float f = 1.0f - 0.55f * (float)i / (float)(n - 1);
+        uint16_t col = scaleColor(tft.textcolor, f);
+        tft.setTextColor(col, bg);
+      } else {
+        tft.setTextColor(tft.textcolor, bg);
+      }
       tft.drawString(one, cx + (cell - gw) / 2, y);
       if (useCache) prevText[i] = ch;
     }
@@ -5263,8 +5961,25 @@ static int clockTimeInkOffset(uint8_t fallbackSize) {
 // respektuje setTextDatum i setTextPadding (padding czysci cala szerokosc pasa
 // przy sekundowej aktualizacji zegara). Zwraca szerokosc napisu.
 static int clockDrawCentered(int bandY, int bandH, const char *text, uint16_t fg,
-                             uint16_t bg, uint8_t fallbackSize, bool forTime) {
+                             uint16_t bg, uint8_t fallbackSize, bool forTime,
+                             bool rainbow = false, bool gradient = false,
+                             bool skipBgClear = false) {
   bool useFont = clockFontHasFile(clockFontIndex, forTime);
+
+  // fix29: chwilowy brak RAM -> zegar rysuje sie czcionka wbudowana (fallback w
+  // clockFontHasFile). Powrot do czcionki VLW w trybie "oddychania" (skipBgClear)
+  // nie czyscil calego pasa (globalny clear w clockDrawMonospace jest tam
+  // pomijany), wiec stare cyfry czcionki domyslnej zostawaly i nakladaly sie na
+  // duza czcionke. Czyscimy caly pas TYLKO przy zmianie trybu czcionki (rzadkie
+  // zdarzenie, nie migocze w trybie oddychania).
+  static int lastTimeFontMode = -1;
+  if (forTime) {
+    const int nowMode = useFont ? 1 : 0;
+    if (lastTimeFontMode != -1 && lastTimeFontMode != nowMode) {
+      tft.fillRect(240 - 200, bandY + bandH / 2 - 30, 400, 60, bg);
+    }
+    lastTimeFontMode = nowMode;
+  }
 
   tft.setTextDatum(TC_DATUM);
   tft.setTextPadding(forTime ? 360 : 0);
@@ -5290,12 +6005,36 @@ static int clockDrawCentered(int bandY, int bandH, const char *text, uint16_t fg
   // Godzina z czcionka VLW: rysuj w stalych komorkach, aby szerokosc nie zmieniala
   // sie przy waskich cyfrach ("1") i caly zegar byl rowno wysrodkowany.
   if (useFont && forTime) {
-    w = clockDrawMonospace(text, 240, cy, bg);
+    w = clockDrawMonospace(text, 240, cy, bg, true, rainbow, gradient, skipBgClear);
   } else {
     // Brak czcionki VLW (np. chwilowy brak pamieci) -> czcionka wbudowana.
     // Uniewaznij pamiec podreczna, aby powrot do VLW przerysowal caly zegar.
     if (forTime) clockMonoInvalidate();
-    tft.drawString(text, 240, cy);
+    if (rainbow) {
+      // Tecza na czcionce wbudowanej: kazda cyfra osobnym kolorem, hue
+      // przesuwany co 5 s (jak w clockDrawMonospace) - brak migotania.
+      // UWAGA: musimy wylaczyc padding (setTextPadding(0)), bo inaczej
+      // kazdy pojedynczy znak rysowany drawString() czyscibly caly pas
+      // (padX=360 dla forTime) i kasowal poprzednie cyfry - "tecza"
+      // w czcionce domyslnej wygladala jak smugi/brakujace znaki.
+      tft.setTextPadding(0);
+      int n = (int)strlen(text);
+      int tw = tft.textWidth(text);
+      int cx = 240 - tw / 2;
+      int rstep = (int)(millis() / 5000UL);
+      // Czyscimy pas tla raz (jak clockDrawMonospace robi przed rysunkiem).
+      tft.fillRect(240 - tw / 2 - 2, cy - 8, tw + 4, tft.fontHeight() + 16, bg);
+      for (int i = 0; i < n; i++) {
+        char one[2] = {text[i], '\0'};
+        uint16_t col = hsv565((int)(rstep + i * 34) % 256, 100, 100);
+        tft.setTextColor(col, bg);
+        tft.drawString(one, cx, cy);
+        cx += tft.textWidth(one);
+      }
+      tft.setTextColor(fg, bg);
+    } else {
+      tft.drawString(text, 240, cy);
+    }
   }
 
   if (useFont) tft.unloadFont();
@@ -5451,11 +6190,246 @@ static const uint8_t *vlwFontCached(const char *path) {
   return buf;
 }
 
+// ================= TAPETA EKRANU GLOWNEGO =================
+// Uzytkownik moze wgrac wlasny obraz (BMP/PNG/JPG) z panelu WWW
+// (target "wallpaper" -> /wall.*). Rysowany jako tlo zegara.
+static void removeOldWallpaperVariants() {
+  static const char *exts[] = {".bmp", ".png", ".jpg", ".jpeg"};
+  for (const char *e : exts) {
+    String p = String("/wall") + e;
+    if (LittleFS.exists(p)) LittleFS.remove(p);
+  }
+}
+
+// Zwraca sciezke tapety (pierwszy istniejacy wariant), inaczej "".
+static String findWallpaperPath() {
+  static const char *cands[] = {"/wall.bmp", "/wall.png", "/wall.jpg", "/wall.jpeg"};
+  if (!littleFsReady) return "";
+  for (const char *c : cands) {
+    if (LittleFS.exists(c)) return String(c);
+  }
+  return "";
+}
+
+// Rysuje tapete na calym ekranie (480x320) jako tlo zegara.
+// Zwraca true, gdy tapeta zostala narysowana.
+static bool drawClockWallpaper() {
+  if (!tftInitialized || !wallpaperEnabled) return false;
+  if (wallpaperPath.length() == 0) wallpaperPath = findWallpaperPath();
+  if (wallpaperPath.length() == 0) return false;
+  return drawImageFromFS(wallpaperPath.c_str());
+}
+
+// ================= EKRAN POWITALNY =================
+// Uzytkownik moze wgrac wlasny obraz (BMP/PNG/JPG) z panelu WWW
+// (target "welcome" -> /welcome.<ext>). Rysowany zamiast domyslnej
+// wiadomosci powitalnej po starcie, az do dotkniecia.
+static void removeOldWelcomeVariants() {
+  static const char *exts[] = {".bmp", ".png", ".jpg", ".jpeg"};
+  for (const char *e : exts) {
+    String p = String("/welcome") + e;
+    if (LittleFS.exists(p)) LittleFS.remove(p);
+  }
+}
+
+// Zwraca sciezke obrazu ekranu powitalnego (pierwszy istniejacy wariant),
+// inaczej "".
+static String findWelcomePath() {
+  static const char *cands[] = {"/welcome.bmp", "/welcome.png", "/welcome.jpg", "/welcome.jpeg"};
+  if (!littleFsReady) return "";
+  for (const char *c : cands) {
+    if (LittleFS.exists(c)) return String(c);
+  }
+  return "";
+}
+  // Nakladka na wlasnej grafice powitalnej (tlo Gemini): wersja na srodku u
+  // gory, autorstwo w dolnej czesci - bez dodatkowego tytulu "ESP32-HAM-CLOCK"
+  // i bez czarnych paskow (napisy leza wprost na grafice). Cien (drop shadow)
+  // rysowany ciemnym tekstem przesunietym wzdluz osi (1..shadowLen), na to zolty
+  // tekst - daje efekt oddzielenia od obrazka bez zaslania go paskiem.
+  static void drawWelcomeTextWithShadow(const String &txt, int x, int y, int shadowLen) {
+    for (int s = 1; s <= shadowLen; s++) {
+      tft.setTextColor(TFT_BLACK);
+      tft.setCursor(x + s, y + s);
+      tft.print(txt);
+    }
+    tft.setTextColor(TFT_YELLOW);
+    tft.setCursor(x, y);
+    tft.print(txt);
+  }
+
+  static void drawWelcomeOverlay() {
+    // fix41: wieksza, czytelniejsza czcionka (Inter-Regular20 zamiast 12) i
+    // mocniejszy cien (3 px). Inter12 na grafice byl malo czytelny; polskie
+    // znaki sa w obu (sprawdzone w .vlw). Inter24 sie nie miescil na 480 px
+    // (najdluzsza linia 512 px vs 438 px dla Inter20).
+    tft.setTextSize(1);
+    const uint8_t *vlwW = vlwFontCached(ROBOTO_FONT20_FILE);
+    if (vlwW) tft.loadFont(vlwW);
+
+    // Wersja: na srodku u gory ekranu.
+    String ver = String("v") + FIRMWARE_VERSION;
+    int verW = tft.textWidth(ver);
+    drawWelcomeTextWithShadow(ver, 240 - verW / 2, 18, 3);
+
+    const int startY = 62;
+    const int lineGap = 25;
+    String lines[] = {
+      "Projekt bazowy: Konrad Wiśniewski SP3KON",
+      "Adaptacja i rozwój: Tomasz SP9TNV",
+      "Kontakt: SP9TNV@gmail.com",
+      "Licencja MIT"
+    };
+    for (int i = 0; i < 4; i++) {
+      int textWidth = tft.textWidth(lines[i]);
+      drawWelcomeTextWithShadow(lines[i], 240 - textWidth / 2, startY + i * lineGap, 3);
+    }
+
+    if (vlwW) tft.unloadFont();
+  }
+
+
+// fix51: status WiFi na ekranie bootu - widoczny od startu do polaczenia.
+static void drawBootWifiStatus() {
+  if (!tftInitialized) return;
+  tft.setTextSize(1);
+  const uint8_t *vlwFb = vlwFontCached(ROBOTO_FONT12_FILE);
+  if (vlwFb) tft.loadFont(vlwFb);
+  String txt;
+  if (WiFi.status() == WL_CONNECTED) {
+    String ssid = WiFi.SSID();
+    if (ssid.length() == 0) ssid = "?";
+    txt = "WiFi: OK - " + ssid;
+  } else if ((WiFi.getMode() & WIFI_AP) != 0) {
+    txt = "WiFi: TRYB AP";
+  } else {
+    txt = "WiFi: lacz sie...";
+  }
+  int tw = tft.textWidth(txt);
+  tft.fillRect(0, 294, 480, 24, TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(240 - tw / 2, 300);
+  tft.print(txt);
+  if (vlwFb) tft.unloadFont();
+}
+
+// Ekran powitalny po starcie: domyslna wiadomosc (tytul/grafika/autorstwo)
+// albo wlasna grafika /welcome.<ext> wgrana przez WWW.
+void drawWelcomeScreenYellow() {
+  if (!tftInitialized) {
+    return;
+  }
+
+  // Wlasna grafika ekranu powitalnego ma pierwszenstwo.
+  if (littleFsReady) {
+    String welcomePath = findWelcomePath();
+    if (welcomePath.length() > 0) {
+      uint32_t wsStart = millis();
+      if (drawImageFromFS(welcomePath.c_str())) {
+        Serial.printf("[Welcome] Zaladowano ekran powitalny: %s (%u ms)\n",
+                      welcomePath.c_str(), (unsigned)(millis() - wsStart));
+        // fix49: nakladke (wersja+autorstwo) rysujemy TYLKO na wbudowanym
+        // domyslnym ekranie (/welcome.bmp z LittleFS). Na grafice wgranej przez
+        // WWW nie ma napisow; flaga NVS user_welcome pokrywa takze upload BMP.
+        bool userWelcome = false;
+        if (preferences != nullptr) userWelcome = preferences->getBool("user_welcome", false);
+        if (!userWelcome && welcomePath.equals("/welcome.bmp")) {
+#ifndef WELCOME_NO_TEXT
+          drawWelcomeOverlay();
+#endif
+        }
+        return;
+      }
+      Serial.printf("[Welcome] Plik %s istnieje, ale dekodowanie nie udalo sie\n", welcomePath.c_str());
+    }
+  }
+
+  tft.fillScreen(UI_COL_BG);
+  const int centerX = 240;
+
+#ifndef WELCOME_NO_TEXT
+  // --- Tytul ---
+  const char *title = "ESP32-HAM-CLOCK";
+  tft.setTextSize(3);
+  tft.setTextColor(TFT_YELLOW, UI_COL_BG);
+  int titleW = tft.textWidth(title);
+  tft.setCursor(centerX - titleW / 2, 8);
+  tft.print(title);
+#endif
+
+  // Cienka linia akcentu pod tytulem.
+  tft.drawFastHLine(centerX - 150, 40, 300, UI_COL_ACCENT);
+
+  // --- Grafika: maszt antenowy + fale radiowe ---
+  const int tipY = 92;
+  const int baseY = 208;
+
+  // Fale radiowe - wspolsrodkowe okregi wokol wierzcholka anteny.
+  for (int i = 0; i < 3; i++) {
+    int r = 18 + i * 14;
+    tft.drawCircle(centerX, tipY, r, (i % 2) ? UI_COL_ACCENT2 : UI_COL_ACCENT);
+  }
+  // Krotkie "dipole" po bokach masztu.
+  tft.drawFastHLine(centerX - 42, tipY + 34, 84, UI_COL_ACCENT);
+  tft.drawFastHLine(centerX - 62, tipY + 74, 124, UI_COL_ACCENT);
+
+  // Maszt (rysowany po falach, zeby byl na wierzchu).
+  tft.fillRect(centerX - 3, tipY, 6, baseY - tipY, UI_COL_TEXT);
+  // Kratownica - skosy.
+  for (int y = tipY + 6; y < baseY - 12; y += 18) {
+    tft.drawLine(centerX - 3, y, centerX + 3, y + 18, UI_COL_DIM);
+    tft.drawLine(centerX + 3, y, centerX - 3, y + 18, UI_COL_DIM);
+  }
+  // Swiatlo ostrzegawcze na szczycie.
+  tft.fillCircle(centerX, tipY - 6, 4, UI_COL_RED);
+
+  // Ziemia / podstawa.
+  tft.drawFastHLine(centerX - 110, baseY, 220, UI_COL_BORDER);
+  for (int x = centerX - 110; x <= centerX + 110; x += 20) {
+    tft.drawFastVLine(x, baseY, 4, UI_COL_BORDER);
+  }
+
+  // Etykieta pod grafika.
+#ifndef WELCOME_NO_TEXT
+  const char *lbl = "HAM RADIO  -  AMATEUR RADIO STATION";
+  tft.setTextSize(1);
+  tft.setTextColor(UI_COL_ACCENT, UI_COL_BG);
+  int lblW = tft.textWidth(lbl);
+  tft.setCursor(centerX - lblW / 2, baseY + 2);
+  tft.print(lbl);
+#endif
+
+  // --- Stopka: autorstwo ---
+#ifndef WELCOME_NO_TEXT
+  String lines[] = {
+    String("version v") + FIRMWARE_VERSION,
+    "Projekt bazowy: Konrad Wiśniewski SP3KON",
+    "Adaptacja i rozwój: Tomasz SP9TNV.",
+    "Kontakt: SP9TNV@gmail.com",
+    "Projekt udostępniany na licencji MIT"
+  };
+  // Font 2 w rozmiarze 1x (16 px), jak w poprzedniej wersji ekranu. textSize(2)
+  // dawalo 32 px wysokosci przy lineGap=17 -> kolejne linie nakladaly sie.
+  const int startY = 222;
+  const int lineGap = 19;
+  tft.setTextSize(1);
+  const uint8_t *vlwFb = vlwFontCached(ROBOTO_FONT12_FILE);
+  if (vlwFb) tft.loadFont(vlwFb);
+  for (int i = 0; i < 5; i++) {
+    int textWidth = tft.textWidth(lines[i]);
+    tft.setTextColor(TFT_YELLOW, UI_COL_BG);
+    tft.setCursor(centerX - (textWidth / 2), startY + i * lineGap);
+    tft.print(lines[i]);
+  }
+  if (vlwFb) tft.unloadFont();
+#endif
+}
+
 // ================= EKRAN 1: STARSZA WERSJA (v1.4.3) =================
 // Klasyczny uklad: pomaranczowy naglowek z logo/klockiem/WiFi/bateria,
 // ramka ze znakiem + duzy zegar cyfrowy + data + imieniny, adres IP i strzalki.
 void drawHamClockClassic() {
-  tft.fillScreen(TFT_BLACK);
+  if (!drawClockWallpaper()) tft.fillScreen(TFT_BLACK);
   clockMonoGeneration++;  // nowy ekran -> wymus pelne przerysowanie zegara
   screen1HeaderNeedsRedraw = true;
 
@@ -5493,7 +6467,7 @@ void drawHamClockClassic() {
                      ? getTimezoneTimeString("%H:%M:%S", 9)
                      : getUtcTimeString();
   const int timeY = 126;
-  int timeW = clockDrawCentered(timeY, 52, timeStr.c_str(), TFT_WHITE, TFT_BLACK, 7, true);
+  int timeW = clockDrawCentered(timeY, 52, timeStr.c_str(), clockEffectiveColor(), TFT_BLACK, 7, true, (clockColorMode==CLOCK_COLOR_RAINBOW), false);
   clockHitX = max(10, (screenW - timeW) / 2) - 10;
   clockHitY = timeY - 5;
   clockHitW = timeW + 20;
@@ -5577,22 +6551,141 @@ void drawHamClockClassic() {
   tft.setCursor((screenW - tft.textWidth(ipStr)) / 2, screenH - 20);
   tft.print(ipStr);
 
-  // Strzalki nawigacyjne.
-  int arrowY = screenH - 30;
-  int arrowSize = 12;
-  tft.fillTriangle(15, arrowY, 15 + arrowSize, arrowY - arrowSize, 15 + arrowSize, arrowY + arrowSize, TFT_RADIO_ORANGE);
-  tft.fillTriangle(screenW - 15, arrowY, screenW - 15 - arrowSize, arrowY - arrowSize, screenW - 15 - arrowSize, arrowY + arrowSize, TFT_RADIO_ORANGE);
+  // Strzalki nawigacyjne (wspólny rozmiar/pozycja jak na pozostałych ekranach).
+  drawNavArrows(TFT_RADIO_ORANGE);
 
 #ifdef BATTERY_MONITORING_ENABLED
   drawBatteryQuickUpdate(true);
 #endif
 }
 
-// Aktualizacja duzego zegara cyfrowego (styl klasyczny).
+// ===== Tryby koloru zegara (pozycje 1-8) =====
+
+// Rozjasnienie/ściemnienie koloru RGB565 o zadany wspolczynnik (0..1).
+// 1.0 = ten sam, 0.0 = czarny; >1 rozjasnia w strone bieli.
+static uint16_t scaleColor(uint16_t c, float f) {
+  uint8_t r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
+  float rf = r / 31.0f, gf = g / 63.0f, bf = b / 31.0f;
+  rf *= f; gf *= f; bf *= f;
+  if (rf > 1.0f) rf = 1.0f;
+  if (gf > 1.0f) gf = 1.0f;
+  if (bf > 1.0f) bf = 1.0f;
+  return rgb565((uint8_t)(rf * 255), (uint8_t)(gf * 255), (uint8_t)(bf * 255));
+}
+
+// Interpolacja HSV miedzy dwoma kolorami palety (dla plynnego mixu).
+static uint16_t clockBlendPalette(int fromIdx, int toIdx, float t) {
+  int h1, s1, v1, h2, s2, v2;
+  rgb565ToHsv(CLOCK_MIX_PALETTE[fromIdx], h1, s1, v1);
+  rgb565ToHsv(CLOCK_MIX_PALETTE[toIdx], h2, s2, v2);
+  // Krotka droga w kole barw (+/-180).
+  int dh = h2 - h1;
+  int half = 128;
+  if (dh > half) dh -= 256;
+  if (dh < -half) dh += 256;
+  int h = h1 + (int)(dh * t);
+  h = ((h % 256) + 256) % 256;
+  int s = s1 + (int)((s2 - s1) * t);
+  int v = v1 + (int)((v2 - v1) * t);
+  return hsv565(h, s, v);
+}
+
+// Kolor wg pory dnia (tryb CLOCK_COLOR_TIME_OF_DAY).
+// Noc (22-6): clockNightColor; swit/zmierzch: cieple odcienie; dzien: bialy.
+static uint16_t clockTimeOfDayColor() {
+  struct tm ti;
+  if (!getLocalTime(&ti, 0)) return clockDigitsColor;
+  int h = ti.tm_hour;
+  if (h >= 22 || h < 6) return clockNightColor;          // noc
+  if (h >= 6 && h < 9)  return 0xFFE0;                   // poranek: zolty
+  if (h >= 17 && h < 22) return 0xFD20;                  // wieczor: pomaranczowy
+  return 0xFFFF;                                          // dzien: bialy
+}
+
+// Losowy kolor co pelna godzine (tryb CLOCK_COLOR_RANDOM_HOUR).
+static uint16_t clockRandomHourColor() {
+  struct tm ti;
+  if (!getLocalTime(&ti, 0)) return clockDigitsColor;
+  if (ti.tm_hour != lastRandomHour) {
+    lastRandomHour = ti.tm_hour;
+    clockDigitsColor = CLOCK_MIX_PALETTE[random(CLOCK_MIX_COUNT)];
+  }
+  return clockDigitsColor;
+}
+
+// Tryb MIX: wybierz nastepny kolor (z opcjonalnym plynnym przejsciem).
+static void maybeMixClockColor() {
+  if (clockColorMode != CLOCK_COLOR_MIX) return;
+  struct tm ti;
+  if (!getLocalTime(&ti, 0)) return;
+  int minute = ti.tm_hour * 60 + ti.tm_min;
+  if (minute == lastMixClockMinute) return;
+  lastMixClockMinute = minute;
+  clockMixBlendFrom = clockColorMixIndex;
+  clockColorMixIndex = (clockColorMixIndex + 1) % (int)CLOCK_MIX_COUNT;
+  clockMixBlendTo = clockColorMixIndex;
+  clockMixSwitchedAtMs = millis();
+  if (!clockMixSmooth) {
+    clockDigitsColor = CLOCK_MIX_PALETTE[clockColorMixIndex];
+  }
+}
+
+// Biezacy kolor zegara wg aktywnego trybu. Nie dotyczy TECZY (ta rysuje
+// kazda cyfre osobno w clockDrawMonospace). ODDYCHANIE zwraca kolor
+// pulsujacy jasnoscia wokol biezacego.
+static uint16_t clockEffectiveColor() {
+  switch (clockColorMode) {
+    case CLOCK_COLOR_MIX: {
+      if (clockMixSmooth) {
+        // Interpolacja w ciagu minuty (plynne przejscie zamiast przeskoku).
+        float t = (float)((millis() - clockMixSwitchedAtMs) % 60000UL) / 60000.0f;
+        return clockBlendPalette(clockMixBlendFrom, clockMixBlendTo, t);
+      }
+      return CLOCK_MIX_PALETTE[clockColorMixIndex];
+    }
+    case CLOCK_COLOR_TIME_OF_DAY:
+      return clockTimeOfDayColor();
+    case CLOCK_COLOR_RANDOM_HOUR:
+      return clockRandomHourColor();
+    case CLOCK_COLOR_BREATH: {
+      // "Oddychanie": jasnosc cyfr pulsuje wokol biezacego koloru.
+      // Okres 4 s, amplituda ~45% w dol od pelnej jasnosci.
+      float t = fmodf((float)(millis() % 4000UL) / 1000.0f, 4.0f) / 4.0f;
+      float br = 0.55f + 0.45f * (0.5f + 0.5f * sinf(2.0f * 3.14159265f * t));
+      int h, s, v;
+      rgb565ToHsv(clockDigitsColor, h, s, v);
+      return hsv565(h, s, constrain((int)(v * br), 1, 255));
+    }
+    default:
+      return clockDigitsColor;
+  }
+}
+
+// Pomocniczy strzal w tryb - uzycie z menu / WWW.
+static void clockSetMode(uint8_t mode) {
+  clockColorMode = mode;
+  clockColorMixActive = (mode == CLOCK_COLOR_MIX);
+  clockRainbowActive = (mode == CLOCK_COLOR_RAINBOW);
+  lastMixClockMinute = -1;
+  lastRandomHour = -1;
+}
+
+// Czas od ostatniego nowego spotu DX (sekundy) - do "tchnienia aktywnoscia".
+static unsigned long lastDxActivityMs = 0;
+// Aktywnosc: zwraca true, gdy nowy spot DX pojawil sie w ostatnich 3 s.
+static bool dxActivityNow() {
+  if (spotCount == 0) return false;
+  unsigned long now = millis();
+  static unsigned long prevSpotCountStamp = 0;
+  // Prosty sposob: jesli spotCount nie zmienil sie od dawna, brak aktywnosci.
+  return (now - lastDxActivityMs) < 3000UL;
+}
+
 static void updateScreen1ClockClassic() {
   if (!tftInitialized || currentScreen != SCREEN_HAM_CLOCK || inMenu) {
     return;
   }
+  maybeMixClockColor();
   String timeStr = (screen1TimeMode == SCREEN1_TIME_LOCAL)
                      ? getTimezoneTimeString("%H:%M:%S", 9)
                      : getUtcTimeString();
@@ -5600,9 +6693,22 @@ static void updateScreen1ClockClassic() {
   // w kazdej iteracji petli (setki razy na sekunde), co dawalo migotanie
   // cyfr na SPI. Zmiana tekstu = dokladnie raz na sekunde.
   static String lastClassicTime;
-  if (timeStr == lastClassicTime) return;
+  // ODDYCHANIE: nadpisuj cyfry nowym kolorem co ~50 ms, bez czyszczenia tla
+  // (skipBgClear) - brak migotania, cyfry "oddychaja" jasnoscia.
+  if (clockColorMode == CLOCK_COLOR_BREATH) {
+    static unsigned long lastBreathMs = 0;
+    unsigned long nw = millis();
+    if (nw - lastBreathMs < 50) return;
+    lastBreathMs = nw;
+    lastClassicTime = timeStr;
+    clockDrawCentered(126, 52, timeStr.c_str(), clockEffectiveColor(), TFT_BLACK, 7, true, false, false, true);
+    return;
+  }
+  if (timeStr == lastClassicTime) {
+    return;
+  }
   lastClassicTime = timeStr;
-  clockDrawCentered(126, 52, timeStr.c_str(), TFT_WHITE, TFT_BLACK, 7, true);
+  clockDrawCentered(126, 52, timeStr.c_str(), clockEffectiveColor(), TFT_BLACK, 7, true, (clockColorMode==CLOCK_COLOR_RAINBOW), false);
 }
 
 // ================= EKRAN 1: ZEGAR w stylu nowoczesnym =================
@@ -5617,10 +6723,13 @@ static void hamClockModernHeader() {
   tft.drawFastHLine(0, headerH - 1, screenW, HC_CYAN);
 
   String logo = "ESP32-HAM-CLOCK";
-  tft.setTextSize(2);
+  tft.setTextSize(1);
+  tft.setFreeFont(&FreeSansBold12pt7b);
+  tft.setTextDatum(TC_DATUM);
   tft.setTextColor(HC_WHITE, HC_BG);
-  tft.setCursor((screenW - tft.textWidth(logo)) / 2, 12);
-  tft.print(logo);
+  tft.drawString(logo, screenW / 2, 13);
+  tft.setTextDatum(TL_DATUM);
+  tft.setFreeFont();
 
   drawWifiSignalBars(screenW - 45, 8, -1, HC_BG);
   drawBatteryIcon(screenW - 82, 8, -1, HC_BG);
@@ -5652,7 +6761,7 @@ static void hamClockModernTime() {
                      ? getTimezoneTimeString("%H:%M:%S", 9)
                      : getUtcTimeString();
   const int timeY = 126;
-  int w = clockDrawCentered(timeY, 52, timeStr.c_str(), clockDigitsColor, HC_BG, 7, true);
+  int w = clockDrawCentered(timeY, 52, timeStr.c_str(), clockEffectiveColor(), HC_BG, 7, true, (clockColorMode==CLOCK_COLOR_RAINBOW), false);
   clockHitX = max(10, (480 - w) / 2) - 10;
   clockHitY = timeY - 5;
   clockHitW = w + 20;
@@ -5736,14 +6845,12 @@ static void hamClockModernIpAndArrows() {
   tft.setCursor((480 - tft.textWidth(ipStr)) / 2, 320 - 20);
   tft.print(ipStr);
 
-  int arrowY = 320 - 30;
-  int arrowSize = 12;
-  tft.fillTriangle(15, arrowY, 15 + arrowSize, arrowY - arrowSize, 15 + arrowSize, arrowY + arrowSize, HC_CYAN);
-  tft.fillTriangle(480 - 15, arrowY, 480 - 15 - arrowSize, arrowY - arrowSize, 480 - 15 - arrowSize, arrowY + arrowSize, HC_CYAN);
+  // Strzalki nawigacyjne (wspólny kolor/rozmiar jak na pozostałych ekranach).
+  drawNavArrows(navArrowColor());
 }
 
 static void drawHamClockModern() {
-  tft.fillScreen(HC_BG);
+  if (!drawClockWallpaper()) tft.fillScreen(HC_BG);
   clockMonoGeneration++;  // nowy ekran -> wymus pelne przerysowanie zegara
 
   hamClockModernHeader();
@@ -5767,10 +6874,12 @@ static void updateScreen1ClockModern() {
   if (!tftInitialized || currentScreen != SCREEN_HAM_CLOCK || inMenu) {
     return;
   }
+  maybeMixClockColor();
   String timeStr = (screen1TimeMode == SCREEN1_TIME_LOCAL)
                      ? getTimezoneTimeString("%H:%M:%S", 9)
                      : getUtcTimeString();
-  clockDrawCentered(126, 52, timeStr.c_str(), clockDigitsColor, HC_BG, 7, true);
+  bool breath = (clockColorMode == CLOCK_COLOR_BREATH);
+  clockDrawCentered(126, 52, timeStr.c_str(), clockEffectiveColor(), HC_BG, 7, true, (clockColorMode==CLOCK_COLOR_RAINBOW), false, breath);
 }
 
 static void updateScreen1HeaderModern() {
@@ -5806,7 +6915,7 @@ void drawHamClockIp() {
   tft.setTextSize(2);
   if (connected) {
     String ipStr = ip.toString();
-    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.setTextColor(HC_WHITE, TFT_BLACK);
     tft.setCursor((screenW - tft.textWidth(ipStr)) / 2, 280);
     tft.print(ipStr);
   } else {
@@ -5821,11 +6930,6 @@ void updateScreen1Clock() {
   if (!tftInitialized || currentScreen != SCREEN_HAM_CLOCK || inMenu) {
     return;
   }
-
-  struct tm ti;
-  bool ok = (screen1TimeMode == SCREEN1_TIME_LOCAL) ? getTimeWithTimezone(&ti) : getLocalTime(&ti, 1);
-  if (!ok) return;
-  hamClockDrawHands(ti);
 
   // Analizator widma - odswiez paski i dopisz nowy wiersz wodospadu.
   uint32_t tick = millis() / 250;
@@ -6341,6 +7445,9 @@ void drawPotaCluster() {
 
   int maxRows = getPotaTableMaxRows();
   int displayCount = 0;
+  // fix54: potaSpots czytane pod mutexem (loopTask aktualizuje je w tle -
+  // wyscig na String-ach korumpowal sterte i powodowal resety StoreProhibited).
+  lockDxSpots();
   for (int i = 0; i < potaSpotCount && displayCount < maxRows; i++) {
     if (!spotMatchesScreen7Filters(potaSpots[i])) continue;
     if (enlarged) {
@@ -6395,11 +7502,11 @@ void drawPotaCluster() {
       tft.print(potaSpots[i].frequency, 3); // frequency juĹĽ w MHz
 
       tft.setTextColor(TFT_GREEN);
-      tft.setCursor(240, yPos);
+      tft.setCursor(260, yPos);
       tft.print(potaSpots[i].mode);
 
       tft.setTextColor(TFT_RADIO_ORANGE);
-      tft.setCursor(220, yPos);
+      tft.setCursor(360, yPos);
       String countryText = formatDistanceOrCountry(potaSpots[i], COUNTRY_COL_MAX_LEN);
       tft.print(countryText);
 
@@ -6407,6 +7514,7 @@ void drawPotaCluster() {
     }
     displayCount++;
   }
+  unlockDxSpots();
 
 
   if (displayCount == 0) {
@@ -6456,6 +7564,8 @@ uint32_t computeScreen7Signature() {
 
   int maxDisplaySpots = min(potaSpotCount, getPotaTableMaxRows());
   int displayCount = 0;
+  // fix54: pod mutexem - potaSpots moga byc aktualizowane przez loopTask.
+  lockDxSpots();
   for (int i = 0; i < potaSpotCount && displayCount < maxDisplaySpots; i++) {
     const DXSpot &s = potaSpots[i];
     if (!spotMatchesScreen7Filters(s)) continue;
@@ -6480,6 +7590,7 @@ uint32_t computeScreen7Signature() {
     }
     displayCount++;
   }
+  unlockDxSpots();
 
   return hash;
 }
@@ -6529,6 +7640,8 @@ void updateScreen7Data() {
     yPos += enlarged ? 20 : 18;
 
     int displayCount = 0;
+    // fix54: pod mutexem - potaSpots moga byc aktualizowane przez loopTask.
+    lockDxSpots();
     for (int i = 0; i < potaSpotCount && displayCount < maxRows; i++) {
       if (!spotMatchesScreen7Filters(potaSpots[i])) continue;
       if (yPos >= (tableHeight - 2)) {
@@ -6600,6 +7713,7 @@ void updateScreen7Data() {
       }
       displayCount++;
     }
+    unlockDxSpots();
 
     if (displayCount == 0) {
       tableSprite->setTextColor(TFT_RED);
@@ -6634,6 +7748,8 @@ void updateScreen7Data() {
   yPos += enlarged ? 20 : 18;
 
   int displayCount = 0;
+  // fix54: pod mutexem - potaSpots moga byc aktualizowane przez loopTask.
+  lockDxSpots();
   for (int i = 0; i < potaSpotCount && displayCount < maxRows; i++) {
     if (!spotMatchesScreen7Filters(potaSpots[i])) continue;
     if (yPos >= (tableBottom - 2)) {
@@ -6714,6 +7830,7 @@ void updateScreen7Data() {
     }
     displayCount++;
   }
+  unlockDxSpots();
 
   if (displayCount == 0) {
     tft.setTextColor(UI_COL_WARN);
@@ -6777,13 +7894,15 @@ void drawHamalertCluster() {
     tft.setCursor(50, yPos);  tft.print("CALLSIGN");
     tft.setCursor(125, yPos); tft.print("MHz");
     tft.setCursor(240, yPos); tft.print("MODE");
-    tft.setCursor(220, yPos); tft.print(sanitizePolishToAscii(String(tr(TR_COUNTRY))));
+    tft.setCursor(330, yPos); tft.print(sanitizePolishToAscii(String(tr(TR_COUNTRY))));
   }
   tft.drawFastHLine(0, yPos + 10, 480, TFT_DARKGREY);
   yPos += enlarged ? 20 : 18;
 
   const int maxRows = getHamalertTableMaxRows();
   int displayCount = 0;
+  // fix54: pod mutexem - hamalertSpots moga byc aktualizowane przez loopTask.
+  lockDxSpots();
   for (int i = 0; i < hamalertSpotCount && displayCount < maxRows; i++) {
     if (!spotMatchesScreen8Filters(hamalertSpots[i])) {
       continue;
@@ -6840,7 +7959,7 @@ void drawHamalertCluster() {
       tft.print(hamalertSpots[i].mode);
 
       tft.setTextColor(TFT_RADIO_ORANGE);
-      tft.setCursor(220, yPos);
+      tft.setCursor(330, yPos);
       String countryText = formatDistanceOrCountry(hamalertSpots[i], COUNTRY_COL_MAX_LEN);
       tft.print(countryText);
 
@@ -6848,6 +7967,7 @@ void drawHamalertCluster() {
     }
     displayCount++;
   }
+  unlockDxSpots();
 
   // StrzaĹ‚ki nawigacyjne - ZAWSZE widoczne
 
@@ -6898,6 +8018,8 @@ uint32_t computeScreen8Signature() {
 
   int maxRows = getHamalertTableMaxRows();
   int displayCount = 0;
+  // fix54: pod mutexem - hamalertSpots moga byc aktualizowane przez loopTask.
+  lockDxSpots();
   for (int i = 0; i < hamalertSpotCount && displayCount < maxRows; i++) {
     const DXSpot &s = hamalertSpots[i];
     if (!spotMatchesScreen8Filters(s)) {
@@ -6923,6 +8045,7 @@ uint32_t computeScreen8Signature() {
     }
     displayCount++;
   }
+  unlockDxSpots();
 
   return hash;
 }
@@ -6963,12 +8086,14 @@ void updateScreen8Data() {
     tft.setCursor(50, yPos);  tft.print("CALLSIGN");
     tft.setCursor(125, yPos); tft.print("MHz");
     tft.setCursor(240, yPos); tft.print("MODE");
-    tft.setCursor(220, yPos); tft.print(sanitizePolishToAscii(String(tr(TR_COUNTRY))));
+    tft.setCursor(330, yPos); tft.print(sanitizePolishToAscii(String(tr(TR_COUNTRY))));
   }
   tft.drawFastHLine(0, yPos + 10, 480, TFT_DARKGREY);
   yPos += enlarged ? 20 : 18;
 
   int displayCount = 0;
+  // fix54: pod mutexem - hamalertSpots moga byc aktualizowane przez loopTask.
+  lockDxSpots();
   for (int i = 0; i < hamalertSpotCount && displayCount < maxRows; i++) {
     if (!spotMatchesScreen8Filters(hamalertSpots[i])) {
       continue;
@@ -7028,7 +8153,7 @@ void updateScreen8Data() {
       tft.print(hamalertSpots[i].mode);
 
       tft.setTextColor(TFT_RADIO_ORANGE);
-      tft.setCursor(220, yPos);
+      tft.setCursor(330, yPos);
       String countryText = formatDistanceOrCountry(hamalertSpots[i], COUNTRY_COL_MAX_LEN);
       tft.print(countryText);
 
@@ -7036,6 +8161,7 @@ void updateScreen8Data() {
     }
     displayCount++;
   }
+  unlockDxSpots();
 
   if (displayCount == 0) {
     tft.setTextColor(UI_COL_WARN);
@@ -7109,7 +8235,7 @@ bool readTouchPoint(uint16_t &x, uint16_t &y) {
   return true;
 }
 
-const int SCREEN_ORDER_COUNT = 16;//SCREEN_PAGE_COUNT;
+const int SCREEN_ORDER_COUNT = SCREEN_PAGE_COUNT;//19
 
 ScreenType normalizeScreenType(uint8_t raw) {
   switch (raw) {
@@ -7130,6 +8256,9 @@ ScreenType normalizeScreenType(uint8_t raw) {
     case SCREEN_ISS_PASS_TRACKING:
     case SCREEN_HAM_LOGGER:
     case SCREEN_RADIOSONDE:
+    case SCREEN_WARUNKI:
+    case SCREEN_GRAYLINE:
+    case SCREEN_MOON:
       return (ScreenType)raw;
     default:
       return SCREEN_OFF;
@@ -7157,6 +8286,9 @@ const char* screenTypeToCodeStr(ScreenType t) {
     case SCREEN_HAM_LOGGER: return "logger";
     case SCREEN_ISS_PASS_TRACKING: return "iss";
     case SCREEN_RADIOSONDE: return "radiosondy";
+    case SCREEN_WARUNKI: return "warunki";
+    case SCREEN_GRAYLINE: return "grayline";
+    case SCREEN_MOON: return "moon";
     case SCREEN_OFF:
     default:
       return "off";
@@ -7184,6 +8316,9 @@ ScreenType screenCodeToType(const String &code) {
   if (c == "logger" || c == "log" || c == "hamlogger" || c == "logbook" || c == "qso") return SCREEN_HAM_LOGGER;
   if (c == "iss") return SCREEN_ISS_PASS_TRACKING;
   if (c == "radiosondy" || c == "radiosonda" || c == "sondehub" || c == "sondy") return SCREEN_RADIOSONDE;
+  if (c == "warunki" || c == "conditions" || c == "spaceweather") return SCREEN_WARUNKI;
+  if (c == "grayline" || c == "gray-line" || c == "slonce") return SCREEN_GRAYLINE;
+  if (c == "moon" || c == "ksiezyc" || c == "eme") return SCREEN_MOON;
   return SCREEN_OFF;
 }
 
@@ -7195,12 +8330,12 @@ void loadDefaultScreenOrder() {
 
 void ensureScreenOrderValid() {
   bool hasActive = false;
-  bool seen[SCREEN_HAM_LOGGER + 1] = {false}; // indeksy odpowiadajÄ… ScreenType wartoĹ›ciom (0..15)
+  bool seen[SCREEN_MOON + 1] = {false}; // indeksy odpowiadajÄ… ScreenType wartoĹ›ciom
   for (int i = 0; i < SCREEN_ORDER_COUNT; i++) {
     screenOrder[i] = normalizeScreenType(screenOrder[i]);
     ScreenType t = screenOrder[i];
     if (t != SCREEN_OFF) {
-      if (t >= 0 && t <= SCREEN_HAM_LOGGER) {
+      if (t >= 0 && t <= SCREEN_MOON) {
         if (seen[t]) {
           // drugi raz ten sam ekran Ă˘â‚¬â€ś usuĹ„ duplikat
           screenOrder[i] = SCREEN_OFF;
@@ -7279,6 +8414,175 @@ void drawQrzPopup();
 void handleQrzPopupTouch(uint16_t x, uint16_t y);
 void openQrzPopup(const String &callsign);
 
+// fix51: diagnostyka dotyku - surowe/przeliczone wspolrzedne + krzyzyk.
+static void drawTouchTestLayout() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(10, 8);
+  tft.print("DOTYK - TOUCH TEST");
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(10, 34);
+  tft.print("RAW X:          Y:");
+  tft.setCursor(10, 48);
+  tft.print("SCR X:          Y:");
+  char buf[96];
+  snprintf(buf, sizeof(buf), "xmin %d xmax %d ymin %d ymax %d",
+           touchXMin, touchXMax, touchYMin, touchYMax);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.setCursor(10, 62);
+  tft.print(buf);
+  snprintf(buf, sizeof(buf), "swap %d invX %d invY %d rot %d tft %d",
+           (int)touchSwapXY, (int)touchInvertX, (int)touchInvertY,
+           (int)touchRotation, (int)tftRotation);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.setCursor(10, 76);
+  tft.print(buf);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(10, 94);
+  tft.print("Dotknij 4 brzegi ekranu i spisz RAW X/Y.");
+  tft.setCursor(10, 108);
+  tft.print("EXIT: przytrzymaj L-G rog 1.2 s");
+  tft.drawRect(60, 130, 360, 180, TFT_DARKGREY);
+  tft.drawLine(240, 130, 240, 310, TFT_DARKGREY);
+  tft.drawLine(60, 220, 420, 220, TFT_DARKGREY);
+}
+
+static void handleTouchTest(int16_t rawX, int16_t rawY, uint16_t sx, uint16_t sy, bool isNewTap, uint32_t holdMs) {
+  (void)isNewTap;
+  if (sx < 60 && sy < 42 && holdMs >= 1200) {
+    touchTestActive = false;
+    drawScreen(currentScreen);
+    return;
+  }
+  char buf[80];
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  snprintf(buf, sizeof(buf), "RAW X: %4d    Y: %4d   ", rawX, rawY);
+  tft.fillRect(58, 34, 240, 12, TFT_BLACK);
+  tft.setCursor(58, 34);
+  tft.print(buf);
+  snprintf(buf, sizeof(buf), "SCR X: %3d    Y: %3d   ", sx, sy);
+  tft.fillRect(58, 48, 240, 12, TFT_BLACK);
+  tft.setCursor(58, 48);
+  tft.print(buf);
+  int gx = 60 + (int)sx * 360 / 479;
+  int gy = 130 + (int)sy * 180 / 319;
+  tft.fillRect(60, 130, 360, 180, TFT_BLACK);
+  tft.drawRect(60, 130, 360, 180, TFT_DARKGREY);
+  tft.drawLine(240, 130, 240, 310, TFT_DARKGREY);
+  tft.drawLine(60, 220, 420, 220, TFT_DARKGREY);
+  tft.drawLine(gx - 12, gy, gx + 12, gy, TFT_RED);
+  tft.drawLine(gx, gy - 12, gx, gy + 12, TFT_RED);
+}
+
+// fix53: auto-kalibracja - 4 celowniki (TL, TR, BR, BL).
+static const int autocalTargets[4][2] = {{24, 16}, {456, 16}, {456, 304}, {24, 304}};
+
+static int iround(float v) { return v >= 0 ? (int)(v + 0.5f) : (int)(v - 0.5f); }
+
+static void drawAutoCalLayout() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(10, 10);
+  tft.print("AUTO-KALIBRACJA");
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(10, 42);
+  tft.print("Dotknij srodka bialego celownika");
+  tft.setCursor(10, 56);
+  tft.print("Krok: " + String(autocalStep + 1) + " / 4");
+  tft.setCursor(10, 70);
+  tft.print("Anuluj: przycisk w WWW");
+  int cx = autocalTargets[autocalStep][0];
+  int cy = autocalTargets[autocalStep][1];
+  tft.drawLine(cx - 20, cy, cx + 20, cy, TFT_WHITE);
+  tft.drawLine(cx, cy - 20, cx, cy + 20, TFT_WHITE);
+  tft.drawCircle(cx, cy, 12, TFT_WHITE);
+}
+
+static void handleAutoCalTouch(int16_t rawX, int16_t rawY, bool isNewTap) {
+  if (!isNewTap) return;
+  if (autocalStep >= 4) return;
+  autocalSamples[autocalStep].rx = rawX;
+  autocalSamples[autocalStep].ry = rawY;
+  autocalStep++;
+  if (autocalStep >= 4) {
+    Serial.println("[AUTOCAL] Pobrano 4 punkty - liczenie parametrow...");
+    applyAutoCalibration();
+    autocalStep = 0;
+    touchAutoCalActive = false;
+    drawScreen(currentScreen);
+    return;
+  }
+  drawAutoCalLayout();
+}
+
+static void applyAutoCalibration() {
+  // Srodki krawedzi: TL=0, TR=1, BR=2, BL=3
+  float rxLeft  = (autocalSamples[0].rx + autocalSamples[3].rx) / 2.0f;
+  float rxRight = (autocalSamples[1].rx + autocalSamples[2].rx) / 2.0f;
+  float ryLeft  = (autocalSamples[0].ry + autocalSamples[3].ry) / 2.0f;
+  float ryRight = (autocalSamples[1].ry + autocalSamples[2].ry) / 2.0f;
+  float rxTop    = (autocalSamples[0].rx + autocalSamples[1].rx) / 2.0f;
+  float rxBottom = (autocalSamples[3].rx + autocalSamples[2].rx) / 2.0f;
+  float ryTop    = (autocalSamples[0].ry + autocalSamples[1].ry) / 2.0f;
+  float ryBottom = (autocalSamples[3].ry + autocalSamples[2].ry) / 2.0f;
+
+  bool swap = (fabsf(ryRight - ryLeft) > fabsf(rxRight - rxLeft));
+
+  float aXL = swap ? ryLeft  : rxLeft;
+  float aXR = swap ? ryRight : rxRight;
+  float bYT = swap ? rxTop   : ryTop;
+  float bYB = swap ? rxBottom : ryBottom;
+
+  bool invertX = (aXL > aXR);
+  bool invertY = (bYT > bYB);
+
+  // Ekstrapolacja do pelnego ekranu (0..479 / 0..319)
+  float slopeX = (aXR - aXL) / 432.0f;
+  float ax0   = aXL - 24.0f * slopeX;
+  float ax479 = aXR + (479.0f - 456.0f) * slopeX;
+  int xm = iround(!invertX ? ax0 : ax479);
+  int xM = iround(!invertX ? ax479 : ax0);
+
+  float slopeY = (bYB - bYT) / (304.0f - 16.0f);
+  float by0   = bYT - 16.0f * slopeY;
+  float by319 = bYB + (319.0f - 304.0f) * slopeY;
+  int ym = iround(!invertY ? by0 : by319);
+  int yM = iround(!invertY ? by319 : by0);
+
+  xm = constrain(xm, 0, 4095); xM = constrain(xM, 0, 4095);
+  ym = constrain(ym, 0, 4095); yM = constrain(yM, 0, 4095);
+
+  if (abs(xM - xm) < 60 || abs(yM - ym) < 60) {
+    Serial.println("[AUTOCAL] Za malo rozrzutu punktow - zostawiam stare parametry");
+    return;
+  }
+
+  touchSwapXY = swap;
+  touchInvertX = invertX;
+  touchInvertY = invertY;
+  touchXMin = xm;
+  touchXMax = xM;
+  touchYMin = ym;
+  touchYMax = yM;
+  if (preferences != nullptr) {
+    preferences->putInt("touch_xmin", touchXMin);
+    preferences->putInt("touch_xmax", touchXMax);
+    preferences->putInt("touch_ymin", touchYMin);
+    preferences->putInt("touch_ymax", touchYMax);
+    preferences->putBool("touch_swap", touchSwapXY);
+    preferences->putBool("touch_invx", touchInvertX);
+    preferences->putBool("touch_invy", touchInvertY);
+  }
+  savePreferences();
+  Serial.printf("[AUTOCAL] swap=%d invX=%d invY=%d x[%d..%d] y[%d..%d]\n",
+                (int)swap, (int)invertX, (int)invertY, touchXMin, touchXMax, touchYMin, touchYMax);
+}
+
 // Wspolna obsluga nawigacji ekranow (dotkniecie w rogu / pasie stopki).
 // Zwraca true, jesli przelaczono ekran. `cornerY` to wysokosc, od ktorej
 // dziala obszar nawigacji, `cornerX` - szerokosc strefy przy kazdej krawedzi.
@@ -7308,7 +8612,7 @@ void handleTouchNavigation() {
   const uint16_t menuHitH = 50;
 
   static bool touchActive = false;
-  static unsigned long lastTouchMs = 0;
+  static unsigned long lastReleaseMs = 0;  // koniec poprzedniego dotkniecia (debounce)
   static unsigned long touchStartMs = 0;
   static uint16_t touchStartX = 0;
   static uint16_t touchStartY = 0;
@@ -7332,11 +8636,14 @@ void handleTouchNavigation() {
     screenSleepLastActivityMs = millis();
     bool isNewTap = false;
     if (!touchActive) {
-      if ((now - lastTouchMs) <= 150) {
+      // Krotki debounce od podniesienia palca - chroni przed podwojnym
+      // zarejestrowaniem jednego tapa, ale nie "zjada" szybkich zmian
+      // ekranow/menu (wczesniejszy limit 150 ms od STARTU tapa wycinal
+      // szybkie seria przyciskow w calym firmware).
+      if ((now - lastReleaseMs) < 40) {
         return;
       }
       touchActive = true;
-      lastTouchMs = now;
       touchStartMs = now;
       touchStartX = x;
       touchStartY = y;
@@ -7344,6 +8651,18 @@ void handleTouchNavigation() {
       // Przytrzymanie gdziekolwiek na ekranie Matrix (>=5 s) otwiera menu alarmu.
       matrixGameHoldCandidate = (currentScreen == SCREEN_MATRIX_CLOCK && !inMenu);
       isNewTap = true;
+    }
+
+    if (touchAutoCalActive) {
+      handleAutoCalTouch(rawX, rawY, isNewTap);
+      return;
+    }
+
+    if (touchTestActive) {
+      // EXIT przytrzymaniem ~1.2 s w lewym-gornym rogu; zwykle dotkniecie mierzy punkt.
+      uint32_t holdMs = (touchActive && touchStartMs != 0) ? (now - touchStartMs) : 0;
+      handleTouchTest(rawX, rawY, x, y, isNewTap, holdMs);
+      return;
     }
 
     // Dotkniecie ekranu w trakcie dzwonienia alarmu = potwierdzenie (cisza).
@@ -7377,7 +8696,39 @@ void handleTouchNavigation() {
     if (aprsAlertScreenActive) {
       if (isNewTap && isAprsAlertCloseButtonHit(x, y)) {
         dismissAprsAlertScreen();
+      } else if (isNewTap && isAprsAlertHistoryButtonHit(x, y)) {
+        // HISTORIA (B3): otworz podglad wiadomosci APRS RX/TX. Po zamknieciu
+        // ekranu historii wracamy do alertu (o ile jeszcze trwa).
+        aprsAlertScreenActive = false;
+        aprsMsgHistoryWasAlert = true;
+        aprsMsgHistoryHadPrevScreen = false;
+        aprsMsgHistoryReturnToReply = false;
+        aprsReplyHistoryFilter = "";
+        aprsMsgHistoryScroll = 0;
+        aprsMsgHistoryActive = true;
+        drawAprsHistoryScreen();
+        return;
+      } else if (isNewTap && isAprsAlertReplyButtonHit(x, y)) {
+        // REPLY (RX -> TX): otworz popup odpowiedzi do stacji z alertu.
+        // Wylacz alert, zeby dotyk przejal popup; po zamknieciu (X) wrocimy
+        // do alertu przez aprsReplyFromAlert.
+        aprsAlertScreenActive = false;
+        aprsReplyFromAlert = true;
+        aprsReplyOpenForCall(aprsAlertScreenStation.callsign);
       }
+      return;
+    }
+
+    // Ekran historii APRS (B3).
+    if (aprsMsgHistoryActive) {
+      if (isNewTap) handleAprsHistoryTouch(x, y, true);
+      return;
+    }
+
+    // Popup odpowiedzi APRS (ekran APRS-IS): caly dotyk obsluguje popup,
+    // w tym klawiature - blokuje nawigacje/zmiane ekranow.
+    if (aprsReplyPopupActive) {
+      if (isNewTap) aprsReplyHandleTouch(x, y);
       return;
     }
 
@@ -7413,10 +8764,11 @@ void handleTouchNavigation() {
       }
     }
 
-    // Menu jasnosci nie otwiera sie na ekranie Matrix - tam dlugie przytrzymanie
-    // (>=5 s) nalezy do menu alarmu.
+    // Menu jasnosci / ustawien TFT otwiera sie tylko z EKRANU ZEGARA (HAM CLOCK)
+    // przytrzymaniem 3 s. Na ekranie Matrix dlugie przytrzymanie (>=5 s) nalezy
+    // do menu alarmu; z pozostalych ekranow przytrzymanie nie otwiera tego menu.
     if (!brightnessMenuActive && !alarmMenuActive && !longPressHandled &&
-        currentScreen != SCREEN_MATRIX_CLOCK) {
+        currentScreen == SCREEN_HAM_CLOCK && !inMenu) {
       if (now - touchStartMs >= 3000) {
         brightnessMenuPrevScreen = currentScreen;
         brightnessMenuPrevInMenu = inMenu;
@@ -7453,6 +8805,11 @@ void handleTouchNavigation() {
 
     if (alarmMenuActive) {
       handleAlarmMenuTouch(x, y, isNewTap);
+      return;
+    }
+
+    if (batteryCalMenuActive) {
+      handleBatteryCalMenuTouch(x, y, isNewTap);
       return;
     }
 
@@ -7558,18 +8915,22 @@ void handleTouchNavigation() {
         int headerOffset = 40;
         int clickedRow = (y - headerOffset) / rowHeight;
         if (clickedRow >= 0) {
-          // ZnajdĹş spot w tablicy POTA
+          // ZnajdĹş spot w tablicy POTA (fix54: pod mutexem - potaSpots moga
+          // byc aktualizowane przez loopTask w tle).
           int displayCount = 0;
+          lockDxSpots();
           for (int i = 0; i < potaSpotCount; i++) {
             if (!spotMatchesScreen7Filters(potaSpots[i])) continue;
             if (displayCount == clickedRow) {
               // KlikniÄ™to w ten spot
               String callsign = potaSpots[i].callsign;
+              unlockDxSpots();
               openQrzPopup(callsign);
               return;
             }
             displayCount++;
           }
+          unlockDxSpots();
         }
       }
     }
@@ -7586,9 +8947,38 @@ void handleTouchNavigation() {
         screen6MenuBeaconingTemp = aprsBeaconEnabled;
         screen6MenuAprsAlertTemp = aprsAlertEnabled;
         screen6MenuRangeAlertTemp = aprsAlertNearbyEnabled;
+        screen6MenuBuzzerAlertTemp = enableBuzzerAlert;
+        screen6MenuBuzzerNocTemp = aprsBuzzerNoc;
         screen6MenuLedAlertTemp = enableLedAlert;
+        screen6MenuWxAlertTemp = aprsAlertWxEnabled;
+        screen6MenuAprsVolTemp = aprsBeepVolume;
+        screen6MenuAlertDistanceKmTemp = aprsAlertDistanceKm;
         drawAprsSortMenu();
         return;
+      }
+    }
+    // Klikniecie wiersza stacji na liscie APRS-IS otwiera popup odpowiedzi.
+    // Zakres x = srodek ekranu (80..400), bo rogi (x<80 / x>=400) sa zarezerwowane
+    // dla nawigacji ekranow (handleScreenSwitchTouch) - tak samo jak w DX Cluster.
+    if (currentScreen == SCREEN_APRS_IS && aprsStationCount > 0 && y > 55 && y < 265 && x >= 80 && x < 400) {
+      if (!aprsTnc2MonitorEnabled) {
+        const bool enlarged = isDxTableEnlarged();
+        const int rowH = enlarged ? 27 : 17;
+        const int rowStart = enlarged ? 60 : 58;
+        int rowIndex = (y - rowStart) / rowH;
+        int order[MAX_APRS_DISPLAY_LCD];
+        int displayCount = 0;
+        buildAprsDisplayOrder(order, displayCount);
+        int maxRows = getAprsTableMaxRows();
+        if (rowIndex >= 0 && rowIndex < displayCount && rowIndex < maxRows) {
+          int idx = order[rowIndex];
+          if (idx >= 0 && idx < MAX_APRS_STATIONS && aprsStations[idx].callsign.length() > 0) {
+            aprsReplyFromAlert = false;
+            aprsReplyOpenForCall(aprsStations[idx].callsign);
+            resetTftAutoSwitchTimer();
+            return;
+          }
+        }
       }
     }
       if (currentScreen == SCREEN_APRS_RADAR) {
@@ -7612,8 +9002,20 @@ void handleTouchNavigation() {
         screen6MenuBeaconingTemp = aprsBeaconEnabled;
         screen6MenuAprsAlertTemp = aprsAlertEnabled;
         screen6MenuRangeAlertTemp = aprsAlertNearbyEnabled;
+        screen6MenuBuzzerAlertTemp = enableBuzzerAlert;
+        screen6MenuBuzzerNocTemp = aprsBuzzerNoc;
         screen6MenuLedAlertTemp = enableLedAlert;
+        screen6MenuWxAlertTemp = aprsAlertWxEnabled;
+        screen6MenuAprsVolTemp = aprsBeepVolume;
+        screen6MenuAlertDistanceKmTemp = aprsAlertDistanceKm;
         drawAprsSortMenu();
+        return;
+      }
+      // Przycisk MSG w stopce -> nowa wiadomosc APRS (wpisz znak + tresc).
+      if (!aprsTnc2MonitorEnabled && x >= 336 && x <= 440 && y >= 298 && y <= 320) {
+        aprsReplyFromAlert = false;
+        aprsReplyOpenNewMessage();
+        resetTftAutoSwitchTimer();
         return;
       }
       // Nawigacja ekranow: pas stopki. Obszar jest wiekszy niz w innych ekranach
@@ -7687,14 +9089,15 @@ void handleTouchNavigation() {
     // Nawigacja: dolne obszary dotyku (ok. 80x180)
     // Zamienione kierunki: lewa strona = w prawo (next), prawa strona = w lewo (prev)
     // TYLKO gdy nie jesteĹ›my w ĹĽadnym menu i nie ma aktywnej klawiatury
-    if (!inMenu && !brightnessMenuActive && !screenSaverMenuActive && !screenSleepMenuActive && !touchCalActive && !pskKeyboardActive && !stationKeyboardActive && !loggerKeyboardActive) {
+    if (!inMenu && !brightnessMenuActive && !batteryCalMenuActive && !screenSaverMenuActive && !screenSleepMenuActive && !touchCalActive && !pskKeyboardActive && !stationKeyboardActive && !loggerKeyboardActive) {
       // Ekrany PSK / STACJA / LOGGER maja wlasne przyciski przy dolnej krawedzi
       // (mapa, transceivery, przyciski akcji). Wspolna nawigacja w rogach
       // (y>=60) przechwytywala te dotkniecia, wiec te ekrany obsluguja
       // nawigacje same - tylko w pasie stopki (patrz ich handlery).
       const bool screenHandlesOwnNav = (currentScreen == SCREEN_PSK_MAP ||
                                         currentScreen == SCREEN_STATION ||
-                                        currentScreen == SCREEN_HAM_LOGGER);
+                                        currentScreen == SCREEN_HAM_LOGGER ||
+                                        currentScreen == SCREEN_SUN_SPOTS);
       if (!screenHandlesOwnNav && handleScreenSwitchTouch(x, y, 60, 80)) return;
     }
 
@@ -7711,7 +9114,20 @@ void handleTouchNavigation() {
       handleLoggerTouch(x, y);
       return;
     }
+    // Ekran PROPAGACJA - przyciski pasm/regionow; reszta to nawigacja w rogach.
+    // Znacznie wieksza strefa niz 296, zeby krawedzie ekranu (tak jak w innych
+    // ekranach) przelaczaly strony - kafelki pasm/regionow i tak maja
+    // pierszenstwo (handlePropagationTouch obsluguje je jako pierwszy).
+    if (currentScreen == SCREEN_SUN_SPOTS) {
+      if (!handlePropagationTouch(x, y)) {
+        handleScreenSwitchTouch(x, y, 60, 80);
+      }
+      return;
+    }
   } else {
+    if (touchActive) {
+      lastReleaseMs = now;  // moment podniesienia palca -> debounce na nastepny tap
+    }
     touchActive = false;
     longPressHandled = false;
     matrixGameHoldCandidate = false;
@@ -7882,10 +9298,44 @@ static void uiHamburger(int x, int y) {
   tft.fillRect(x, y + 14, iconW, 3, ink);
 }
 
-// Naglowek ekranu: nowoczesny = ciemna karta + teal linia, klasyczny =
-// pomaranczowa karta + czarny tytul (jak naglowek zegara klasycznego).
-// Tytul jest automatycznie dopasowywany fontem: najpierw Font 2 (16 px), a gdy
-// nie miesci sie miedzy ikona menu (x~34) a WiFi (x~420), schodzimy do Font 1.
+// ========== TEKST Z POLSKIMI ZNAKAMI (ekrany KSIĘŻYC, SŁOŃCE, WARUNKI) ==========
+// Te ekrany rysowaly tekst czcionka wbudowana (bez polskich liter). Ladujemy
+// czcionki VLW (z cache PSRAM) - ladniejsze i z polskimi znakami. Gdy czcionka
+// niedostepna (brak RAM/LittleFS), wracamy do wbudowanej z transliteracja.
+static bool uiVlwActive = false;
+
+// Laduje czcionke VLW (12/20/24) do dalszego rysowania uiText(). Zwraca true,
+// gdy czcionka dostepna - wtedy uiText() uzywa polskich znakow.
+static bool uiVlwBegin(const char *file) {
+  const uint8_t *vlw = vlwFontCached(file);
+  if (!vlw) { uiVlwActive = false; return false; }
+  tft.loadFont(vlw);
+  uiVlwActive = true;
+  return true;
+}
+static void uiVlwEnd() {
+  if (uiVlwActive) { tft.unloadFont(); uiVlwActive = false; }
+}
+
+// Rysuje wiersz tekstu. size = przyblizony rozmiar czcionki wbudowanej uzywany
+// TYLKO w fallbbacku (1=8 px, 2=16 px, 3=24 px); przy aktywnej VLW rozmiar
+// zalezy od zaladowanego pliku (12/20/24).
+static void uiText(int x, int y, int size, const char *text, uint16_t color,
+                   uint16_t bg = UI_COL_BG) {
+  tft.setTextColor(color, bg);
+  if (uiVlwActive) {
+    tft.setCursor(x, y);
+    tft.print(text);
+  } else {
+    tft.setTextSize(size >= 3 ? 3 : size);
+    tft.setCursor(x, y);
+    tft.print(sanitizePolishToAscii(String(text)));
+  }
+}
+static void uiText(int x, int y, int size, const String &text, uint16_t color,
+                   uint16_t bg = UI_COL_BG) {
+  uiText(x, y, size, text.c_str(), color, bg);
+}
 static void uiHeader(const char *title, bool showMenu) {
   const bool classic = uiStyleClassic();
   const uint16_t bg = classic ? TFT_RADIO_ORANGE : UI_COL_CARD;
@@ -7901,8 +9351,30 @@ static void uiHeader(const char *title, bool showMenu) {
   const int leftLimit = 34;
   const int rightLimit = 403;  // bateria przesunieta w lewo (x=408) - nie nachodz na nia
   const int availW = rightLimit - leftLimit;
-  // textWidthFont() jest niezalezne od setTextSize() - mierzymy realna szerokosc
-  // napisu w danym foncie (Font 2 = 16 px, Font 1 = 8 px).
+  // Najpierw czcionka VLW (ladniejsza, z polskimi literami), gdy jest w cache.
+  const uint8_t *vlw = vlwFontCached(ROBOTO_FONT12_FILE);
+  if (vlw) {
+    tft.loadFont(vlw);
+    if (tft.fontLoaded && tft.gUnicode != nullptr) {
+      tft.setTextDatum(TC_DATUM);
+      if (tft.textWidth(title) <= availW) {
+        tft.drawString(title, 240, 7);
+      } else {
+        String t(title);
+        while (t.length() > 1 && tft.textWidth(t.c_str()) > availW) t.remove(t.length() - 1);
+        tft.drawString(t, 240, 7);
+      }
+      tft.unloadFont();
+      tft.setTextColor(fg, bg);
+      tft.setTextDatum(TL_DATUM);
+      drawWifiSignalBars(445, 1, -1, bg);
+      drawBatteryIcon(408, 1, -1, bg);
+      return;
+    }
+    tft.unloadFont();
+  }
+  // Fallback: czcionka wbudowana Font 2 / Font 1.
+  tft.setTextSize(1);
   const int w2 = tft.textWidthFont(title, 2);
   const int w1 = tft.textWidthFont(title, 1);
   if (w2 <= availW) {
@@ -7961,8 +9433,8 @@ static void uiMenuHeader(const char *title) {
 
 // Zegar UTC w lewym gornym rogu naglowka (mniejszy, obok hamburgera przy menu).
 static void uiHeaderClock() {
-  if (!tftInitialized || inMenu || brightnessMenuActive || screenSaverMenuActive ||
-      screenSleepMenuActive || touchCalActive || pskKeyboardActive || alarmMenuActive) {
+  if (!tftInitialized || inMenu || brightnessMenuActive || batteryCalMenuActive ||
+      screenSaverMenuActive || screenSleepMenuActive || touchCalActive || pskKeyboardActive || alarmMenuActive) {
     return;
   }
   String utc = getUtcTimeString();
@@ -7976,20 +9448,28 @@ static void uiHeaderClock() {
 
 // Stopka: strzalki < > + podpis "SWITCH SCREEN" (styl ISS).
 static void uiFooter() {
-  if (inMenu || brightnessMenuActive || screenSaverMenuActive ||
+  if (inMenu || brightnessMenuActive || batteryCalMenuActive || screenSaverMenuActive ||
       screenSleepMenuActive || touchCalActive || pskKeyboardActive || alarmMenuActive) {
     return;
   }
-  const int arrowY = 309;
-  const int arrowSize = 10;
-  const uint16_t arrowCol = uiStyleClassic() ? TFT_RADIO_ORANGE : UI_COL_ACCENT;
-  tft.fillTriangle(14, arrowY, 14 + arrowSize, arrowY - arrowSize, 14 + arrowSize, arrowY + arrowSize, arrowCol);
-  tft.fillTriangle(466, arrowY, 466 - arrowSize, arrowY - arrowSize, 466 - arrowSize, arrowY + arrowSize, arrowCol);
+  drawNavArrows(navArrowColor());
   tft.setTextDatum(TC_DATUM);
   tft.setTextSize(1);
   tft.setTextColor(UI_COL_FAINT, UI_COL_BG);
   tft.drawString("SWITCH SCREEN", 240, UI_FOOTER_Y, 1);
   tft.setTextDatum(TL_DATUM);
+
+  // Przycisk MSG na ekranie APRS-IS: nowa wiadomosc APRS do wpisanego znaku.
+  if (currentScreen == SCREEN_APRS_IS && !aprsTnc2MonitorEnabled) {
+    const int mx = 340, my = 300, mw = 96, mh = 18;
+    const uint16_t mcol = uiStyleClassic() ? TFT_GREEN : (uint16_t)0x1B62;
+    tft.fillRoundRect(mx, my, mw, mh, 4, mcol);
+    tft.drawRoundRect(mx, my, mw, mh, 4, uiStyleClassic() ? TFT_WHITE : UI_COL_FAINT);
+    tft.setTextColor(TFT_WHITE, mcol);
+    tft.setTextDatum(MC_DATUM);
+    tft.drawString("MSG", mx + mw / 2, my + mh / 2, 1);
+    tft.setTextDatum(TL_DATUM);
+  }
 }
 
 // Hamburger rysowany do sprite'a radaru (ten sam wyglad co wersja na tft).
@@ -8192,6 +9672,26 @@ static void aprsRadarRow(int y, const char *label, const char *value, uint16_t v
   aprsRadarRowValue(y, value, valCol);
 }
 
+// Wiersz QTH z WIEKSZA wartoscia (font 2 = 16 px) dla CALL/LOK/SZER/DLUG.
+// Etykieta zostaje Font 1; wartosc jest czytelna i dopasowana do ramki.
+static void aprsRadarRowBig(int y, const char *label, const char *value, uint16_t valCol) {
+  aprsRadarSprite.setTextDatum(TL_DATUM);
+  aprsRadarSprite.setTextSize(1);
+  aprsRadarSprite.setTextColor(ARP_COL_DIM, ARP_COL_PANEL);
+  aprsRadarSprite.drawString(label, ARP_PANEL_X + 6, y, 1);
+  const int x = ARP_PANEL_X + 52;
+  const int maxW = (ARP_PANEL_X + ARP_PANEL_W - 6) - x;
+  String v(value ? value : "");
+  int charW = 8;
+  int fit = maxW / charW;
+  if (fit < 1) fit = 1;
+  if ((int)v.length() > fit) v = v.substring(0, fit);
+  aprsRadarSprite.setTextDatum(TL_DATUM);
+  aprsRadarSprite.setTextSize(1);
+  aprsRadarSprite.setTextColor(valCol, ARP_COL_PANEL);
+  aprsRadarSprite.drawString(v, x, y - 4, 2);
+}
+
 // Panel zakresow na dole, wysrodkowany; aktywny kafelek podswietlony.
 static void aprsRadarRangeTiles() {
   const char *labels[] = {"x0.2", "x0.5", "x1", "x2", "x4"};
@@ -8336,31 +9836,30 @@ static void aprsRadarRenderFrame(float angleDeg, bool advanceBlips) {
   }
 
   // Wlasna stacja (QTH) w centrum: ZNAK wyzej, pod nim LOKATOR + SZER/DLUG.
+  // Oryginalny uklad - male odczyty w centrum; wieksze sa w panelu bocznym QTH.
   sp.fillCircle(ARP_CX, ARP_CY, 3, ARP_COL_TEXT);
   {
     String c = userCallsign.length() > 0 ? userCallsign : String("QTH");
     if (c.length() > 10) c = c.substring(0, 10);
     sp.setTextSize(1);
     sp.setTextDatum(TC_DATUM);
-    // Znak wyzej nad znacznikiem (bylo BC_DATUM przy CY-6).
     sp.setTextColor(ARP_COL_TEXT, ARP_COL_BG);
-    sp.drawString(c, ARP_CX, ARP_CY - 28, 1);
-    // Lokator i wspolrzedne nizej, kazdy z etykieta i danymi.
-    int my = ARP_CY + 8;
-    char lbl[32];
+    sp.drawString(c, ARP_CX, ARP_CY - 20, 1);
+    int my = ARP_CY + 2;
+    char lbl[40];
     sp.setTextColor(ARP_COL_DIM, ARP_COL_BG);
     snprintf(lbl, sizeof(lbl), "LOK: %s", userLocator.length() > 0 ? userLocator.c_str() : "--");
     sp.drawString(lbl, ARP_CX, my, 1);
-    my += 10;
+    my += 9;
     if (userLatLonValid) {
       snprintf(lbl, sizeof(lbl), "SZER: %.4f", userLat);
       sp.drawString(lbl, ARP_CX, my, 1);
-      my += 10;
+      my += 9;
       snprintf(lbl, sizeof(lbl), "DLUG: %.4f", userLon);
       sp.drawString(lbl, ARP_CX, my, 1);
     } else {
       sp.drawString("SZER: --", ARP_CX, my, 1);
-      my += 10;
+      my += 9;
       sp.drawString("DLUG: --", ARP_CX, my, 1);
     }
     sp.setTextDatum(TL_DATUM);
@@ -8370,23 +9869,24 @@ static void aprsRadarRenderFrame(float angleDeg, bool advanceBlips) {
   sp.fillRect(ARP_PANEL_X - 1, 0, ARP_PANEL_W + 1, 320, ARP_COL_PANEL);
   sp.drawFastVLine(ARP_PANEL_X - 1, 0, 320, ARP_COL_GRID);
 
-  // QTH (Moja Stacja): CALL + LOKATOR + wspolrzedne.
+  // QTH (Moja Stacja): CALL + LOKATOR + wspolrzedne. Wartosci WIEKSZE (font 2),
+  // wiersze rozstawione niżej, zeby CALL/LOK/SZER/DLUG byly czytelne.
   aprsRadarSection(6, "QTH");
   char buf[40];
   {
     String call = userCallsign.length() > 0 ? userCallsign : String("(brak)");
     if (call.length() > 12) call = call.substring(0, 12);
-    aprsRadarRow(16, "CALL:", call.c_str(), ARP_COL_TEXT);
-    aprsRadarRow(27, "LOK:", userLocator.length() > 0 ? userLocator.c_str() : "--",
-                 ARP_COL_TEXT);
+    aprsRadarRowBig(18, "CALL:", call.c_str(), ARP_COL_TEXT);
+    aprsRadarRowBig(34, "LOK:", userLocator.length() > 0 ? userLocator.c_str() : "--",
+                    ARP_COL_TEXT);
     if (userLatLonValid) {
       snprintf(buf, sizeof(buf), "%.4f", userLat);
-      aprsRadarRow(38, "SZER:", buf, ARP_COL_TEXT);
+      aprsRadarRowBig(50, "SZER:", buf, ARP_COL_TEXT);
       snprintf(buf, sizeof(buf), "%.4f", userLon);
-      aprsRadarRow(49, "DLUG:", buf, ARP_COL_TEXT);
+      aprsRadarRowBig(66, "DLUG:", buf, ARP_COL_TEXT);
     } else {
-      aprsRadarRow(38, "SZER:", "--", ARP_COL_DIM);
-      aprsRadarRow(49, "DLUG:", "--", ARP_COL_DIM);
+      aprsRadarRowBig(50, "SZER:", "--", ARP_COL_DIM);
+      aprsRadarRowBig(66, "DLUG:", "--", ARP_COL_DIM);
     }
   }
 
@@ -8449,6 +9949,11 @@ static void aprsRadarRenderFrame(float angleDeg, bool advanceBlips) {
     sp.setTextSize(1);
     sp.setTextColor(UI_COL_TEXT, UI_COL_CARD);
     sp.drawString(tb, ARP_PANEL_X - 6, 9, 1);
+    // Miejscowosc QTH z ustawien WWW (APRS-IS) - w prawym gornym rogu, pod UTC.
+    if (aprsQthName.length() > 0) {
+      sp.setTextColor(ARP_COL_MOBILE, UI_COL_CARD);
+      sp.drawString(aprsQthName, ARP_PANEL_X - 6, 25, 1);
+    }
     sp.setTextDatum(TL_DATUM);
   }
 
@@ -8461,10 +9966,7 @@ static void aprsRadarRenderFrame(float angleDeg, bool advanceBlips) {
   // hit-test w dispatcherze dotyku. Napis "SWITCH SCREEN" pomijamy, bo srodek
   // dołu zajmuja kafelki zakresu.
   {
-    const int arrowY = 309;
-    const int arrowSize = 10;
-    sp.fillTriangle(14, arrowY, 14 + arrowSize, arrowY - arrowSize, 14 + arrowSize, arrowY + arrowSize, ARP_COL_SWEEP);
-    sp.fillTriangle(466, arrowY, 466 - arrowSize, arrowY - arrowSize, 466 - arrowSize, arrowY + arrowSize, ARP_COL_SWEEP);
+    drawNavArrowsSprite(sp, navArrowColor());
   }
 
   // Krotka podpowiedz po zmianie zakresu (dotkniecie kafelka na dole).
@@ -8494,6 +9996,9 @@ static void drawAprsRadarBody() {
 // Animacja smugi - wolane cyklicznie z UI_Task gdy ekran radaru jest aktywny.
 static void aprsRadarTick() {
   if (currentScreen != SCREEN_APRS_RADAR || inMenu || !tftInitialized) return;
+  if (aprsAlertScreenActive || weatherAlertScreenActive) return;
+  if (aprsReplyPopupActive) return;
+  if (aprsMsgHistoryActive) return;
   if (!aprsRadarSpriteReady && !ensureAprsRadarSprite()) return;
   aprsRadarSweepAngle += 4.0f;
   if (aprsRadarSweepAngle >= 360.0f) aprsRadarSweepAngle -= 360.0f;
@@ -8646,22 +10151,79 @@ void drawAprsSortMenu() {
   tft.setCursor(10, 74);
   tft.print("APRS Setting:");
 
-  const int checkX = 34;
-  const int checkRowY0 = 94;
-  const int checkRowGap = 28;
+  const int checkX = 26;
+  const int checkRowY0 = 82;
+  const int checkRowGap = 20;
   drawScreen6MenuCheckButton(checkX, checkRowY0 + 0 * checkRowGap, "Beaconing", screen6MenuBeaconingTemp);
   drawScreen6MenuCheckButton(checkX, checkRowY0 + 1 * checkRowGap, "APRS Alert", screen6MenuAprsAlertTemp);
-  drawScreen6MenuCheckButton(checkX, checkRowY0 + 2 * checkRowGap, "Range Alert", screen6MenuRangeAlertTemp);
-  drawScreen6MenuCheckButton(checkX, checkRowY0 + 3 * checkRowGap, "LED / Buzzer", screen6MenuLedAlertTemp);
+  drawScreen6MenuCheckButton(checkX, checkRowY0 + 2 * checkRowGap, "Range Alert (mobile)", screen6MenuRangeAlertTemp);
+  drawScreen6MenuCheckButton(checkX, checkRowY0 + 3 * checkRowGap, "Buzzer", screen6MenuBuzzerAlertTemp);
+  // "Buzzer NOC" obok "Buzzer" w tym samym wierszu - gdy aktywny, zwykly buzzer
+  // jest wymuszony OFF i kazdy alert APRS gra jeden krotki pip (bez melodii).
+  drawScreen6MenuCheckButton(306, checkRowY0 + 3 * checkRowGap, "Buzzer NOC", screen6MenuBuzzerNocTemp);
+  drawScreen6MenuCheckButton(checkX, checkRowY0 + 4 * checkRowGap, "LED", screen6MenuLedAlertTemp);
+  drawScreen6MenuCheckButton(checkX, checkRowY0 + 5 * checkRowGap, "WX Alert (weather)", screen6MenuWxAlertTemp);
+
+  // Suwak glosnosci beepow APRS.
+  const int volX = 30;
+  const int volY = 214;
+  const int volW = 250;
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_LIGHTGREY);
+  tft.setCursor(volX, volY - 13);
+  tft.print(trStr("GLOSNOSC APRS:", "APRS volume:", "APRS-LAUTSTAERKE:", "Vol. APRS:", "Volumen APRS:", "GROMKOST APRS:"));
+  tft.drawRect(volX, volY, volW, 12, TFT_WHITE);
+  int volVal = screen6MenuAprsVolTemp;
+  if (volVal < ALM_VOL_MIN) volVal = ALM_VOL_MIN;
+  if (volVal > ALM_VOL_MAX) volVal = ALM_VOL_MAX;
+  int volFill = (int)((long)(volVal - ALM_VOL_MIN) * (volW - 2) / (ALM_VOL_MAX - ALM_VOL_MIN));
+  tft.fillRect(volX + 1, volY + 1, volFill, 10, TFT_RADIO_ORANGE);
+  char volPct[8];
+  snprintf(volPct, sizeof(volPct), "%d%%", (volVal * 100 + ALM_VOL_MAX / 2) / ALM_VOL_MAX);
+  tft.setTextColor(TFT_WHITE);
+  tft.setCursor(volX + volW + 10, volY - 2);
+  tft.print(volPct);
+
+  // Suwak dystansu ALERT dla stacji ruchomych (0.1 - 500 km), skala logarytmiczna.
+  const int distX = 30;
+  const int distY = 248;
+  const int distW = 250;
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_LIGHTGREY);
+  tft.setCursor(distX, distY - 13);
+  tft.print(trStr("ALERT_Distance (mobile): 0.1-500 km", "ALERT_Distance (mobile): 0.1-500 km",
+                  "ALERT_Distance (mobil): 0.1-500 km", "ALERT_Distance (mobile): 0.1-500 km",
+                  "ALERT_Distance (movil): 0.1-500 km", "ALERT_Distance (моб.): 0.1-500 km"));
+  // tor
+  tft.drawRect(distX, distY, distW, 12, TFT_WHITE);
+  float distNorm = log10f(screen6MenuAlertDistanceKmTemp / 0.1f) / log10f(5000.0f);
+  if (distNorm < 0.0f) distNorm = 0.0f;
+  if (distNorm > 1.0f) distNorm = 1.0f;
+  int distFill = (int)(distNorm * (distW - 2));
+  tft.fillRect(distX + 1, distY + 1, distFill, 10, TFT_RADIO_ORANGE);
+  char distLabel[16];
+  if (screen6MenuAlertDistanceKmTemp < 1.0f) {
+    snprintf(distLabel, sizeof(distLabel), "%.1f km", screen6MenuAlertDistanceKmTemp);
+  } else if (screen6MenuAlertDistanceKmTemp < 100.0f) {
+    snprintf(distLabel, sizeof(distLabel), "%.1f km", screen6MenuAlertDistanceKmTemp);
+  } else {
+    snprintf(distLabel, sizeof(distLabel), "%.0f km", screen6MenuAlertDistanceKmTemp);
+  }
+  tft.setTextColor(TFT_WHITE);
+  tft.setCursor(distX + distW + 10, distY - 2);
+  tft.print(distLabel);
 
   const int closeW = 100;
   const int saveW = 100;
   const int closeH = 26;
   const int closeX = 54;
   const int saveX = 166;
-  const int closeY = 210;
+  const int closeY = 280;
+  // "MSG" obok "SAVE": wyszukanie znaku + wyslanie wiadomosci APRS.
+  const int msgX = saveX + saveW + 10;
   drawFilterTile(closeX, closeY, closeW, closeH, "CLOSE", false);
   drawFilterTile(saveX, closeY, saveW, closeH, "SAVE", false);
+  drawFilterTile(msgX, closeY, saveW, closeH, "MSG", false);
 }
 
 void handleScreen6MenuTouch(uint16_t x, uint16_t y) {
@@ -8687,11 +10249,11 @@ void handleScreen6MenuTouch(uint16_t x, uint16_t y) {
     return;
   }
 
-  const int checkX = 34;
-  const int checkRowY0 = 94;
-  const int checkRowGap = 28;
+  const int checkX = 26;
+  const int checkRowY0 = 82;
+  const int checkRowGap = 20;
   const int checkHitW = 250;
-  const int checkHitH = 22;
+  const int checkHitH = 20;
 
   if (isPointInRect(x, y, checkX, checkRowY0 + 0 * checkRowGap, checkHitW, checkHitH)) {
     screen6MenuBeaconingTemp = !screen6MenuBeaconingTemp;
@@ -8709,7 +10271,66 @@ void handleScreen6MenuTouch(uint16_t x, uint16_t y) {
     return;
   }
   if (isPointInRect(x, y, checkX, checkRowY0 + 3 * checkRowGap, checkHitW, checkHitH)) {
+    // Zwykly "Buzzer" i "Buzzer NOC" sa wzajemnie wykluczajace.
+    screen6MenuBuzzerAlertTemp = !screen6MenuBuzzerAlertTemp;
+    if (screen6MenuBuzzerAlertTemp) screen6MenuBuzzerNocTemp = false;
+    drawAprsSortMenu();
+    return;
+  }
+  // "Buzzer NOC" (obok "Buzzer", row 3) - wlaczenie wycisza zwykly buzzer.
+  if (isPointInRect(x, y, 306, checkRowY0 + 3 * checkRowGap, 160, checkHitH)) {
+    screen6MenuBuzzerNocTemp = !screen6MenuBuzzerNocTemp;
+    if (screen6MenuBuzzerNocTemp) screen6MenuBuzzerAlertTemp = false;
+    drawAprsSortMenu();
+    return;
+  }
+  if (isPointInRect(x, y, checkX, checkRowY0 + 4 * checkRowGap, checkHitW, checkHitH)) {
     screen6MenuLedAlertTemp = !screen6MenuLedAlertTemp;
+    drawAprsSortMenu();
+    return;
+  }
+  if (isPointInRect(x, y, checkX, checkRowY0 + 5 * checkRowGap, checkHitW, checkHitH)) {
+    screen6MenuWxAlertTemp = !screen6MenuWxAlertTemp;
+    drawAprsSortMenu();
+    return;
+  }
+
+  // Suwak glosnosci beepow APRS (obslugiwany rowniez przy przeciaganiu, zeby
+  // dalo sie plynnie zmieniac glosnosc i odsluchac).
+  const int volX = 30;
+  const int volY = 214;
+  const int volW = 250;
+  if (y >= volY - 8 && y <= volY + 14) {
+    long volVal;
+    if (x <= volX) {
+      volVal = ALM_VOL_MIN;
+    } else if (x >= volX + volW) {
+      volVal = ALM_VOL_MAX;
+    } else {
+      volVal = ALM_VOL_MIN + (long)(x - volX) * (ALM_VOL_MAX - ALM_VOL_MIN) / (volW - 1);
+    }
+    screen6MenuAprsVolTemp = (int)volVal;
+    aprsBeepVolume = (int)volVal;  // slysze nowa glosnosc
+    drawAprsSortMenu();
+    aprsBeepPlay();  // probka dzwieku przy zmianie
+    return;
+  }
+
+  // Suwak dystansu ALERT (0.1 - 500 km, skala logarytmiczna).
+  const int distX = 30;
+  const int distY = 248;
+  const int distW = 250;
+  if (y >= distY - 14 && y <= distY + 16) {
+    float distNorm;
+    if (x <= distX) {
+      distNorm = 0.0f;
+    } else if (x >= distX + distW) {
+      distNorm = 1.0f;
+    } else {
+      distNorm = (float)(x - distX) / (float)distW;
+    }
+    screen6MenuAlertDistanceKmTemp = 0.1f * powf(5000.0f, distNorm);
+    screen6MenuAlertDistanceKmTemp = normalizeAprsAlertDistanceKm(screen6MenuAlertDistanceKmTemp);
     drawAprsSortMenu();
     return;
   }
@@ -8719,10 +10340,21 @@ void handleScreen6MenuTouch(uint16_t x, uint16_t y) {
   const int closeH = 26;
   const int closeX = 54;
   const int saveX = 166;
-  const int closeY = 210;
+  const int closeY = 280;
+  const int msgX = saveX + saveW + 10;
   if (isPointInRect(x, y, closeX, closeY, closeW, closeH)) {
     inMenu = false;
     drawScreen(currentScreen);
+    return;
+  }
+
+  // "MSG" obok "SAVE": wyszukanie znaku + wyslanie wiadomosci APRS.
+  // Po zamknieciu popupu (X) wracamy DO TEGO menu APRS Setting.
+  if (isPointInRect(x, y, msgX, closeY, saveW, closeH)) {
+    inMenu = false;
+    aprsReplyFromAlert = false;
+    aprsReplyReturnToMenu = true;
+    aprsReplyOpenNewMessage();
     return;
   }
 
@@ -8730,10 +10362,383 @@ void handleScreen6MenuTouch(uint16_t x, uint16_t y) {
     aprsBeaconEnabled = screen6MenuBeaconingTemp;
     aprsAlertEnabled = screen6MenuAprsAlertTemp;
     aprsAlertNearbyEnabled = screen6MenuRangeAlertTemp;
+    enableBuzzerAlert = screen6MenuBuzzerAlertTemp;
+    aprsBuzzerNoc = screen6MenuBuzzerNocTemp;
+    // NOC nie wylacza enableBuzzerAlert: dzwiek APRS i tak gra (aprsBeepPlayForStation
+    // wybiera cicha nute NOC), a wykluczanie checkboxow juz rozwiazane w menu.
     enableLedAlert = screen6MenuLedAlertTemp;
+    aprsAlertWxEnabled = screen6MenuWxAlertTemp;
+    applyAprsAlertDistanceKm(screen6MenuAlertDistanceKmTemp);
+    aprsBeepVolume = screen6MenuAprsVolTemp;
     savePreferences();
     inMenu = false;
     drawScreen(currentScreen);
+    return;
+  }
+}
+
+// ===== Popup odpowiedzi APRS (dotkniecie wiersza na liscie APRS-IS) =====
+// Rysuje ekran szybkiej odpowiedzi: adresat, gotowe odpowiedzi i przycisk
+// wpisania wlasnego tekstu / wyslania. Wysylanie przez sendAprsMessage.
+void aprsReplyDrawQuick(const char *label, int x, int y, int w, int h) {
+  drawFilterTile(x, y, w, h, label, false);
+}
+
+// Otwarta popup odpowiedzi dla wybranego znaku. Gdy popup znika, wraca do
+// biezacego ekranu (drawScreen(currentScreen)); z alertu APRS wraca do alertu
+// (aprsReplyFromAlert).
+static void aprsReplyOpenForCall(const String &call) {
+  aprsReplyPopupCall = call;
+  aprsReplyPopupActive = true;
+  aprsReplyCustom = "";
+  aprsReplyCustomKeyboard = false;
+  aprsReplyCallInput = false;
+  aprsReplyLookupActive = false;
+  aprsReplyLookupDone = false;
+  aprsReplyLookupInfo = "";
+  aprsReplyLookupWantedCall = "";
+  aprsReplyLookupStartMs = 0;
+  aprsReplyLookupDrawn = false;
+  aprsReplyStatusUntilMs = 0;
+  aprsReplyStatusMsg = "";
+  aprsReplyHistoryFilter = "";
+  aprsReplyDrawPopup();
+}
+
+// Otwiera nowa wiadomosc APRS: od razu klawiatura, ktora edytuje ZNAK docelowy.
+static void aprsReplyOpenNewMessage() {
+  aprsReplyPopupCall = "";
+  aprsReplyPopupActive = true;
+  aprsReplyCustom = "";
+  aprsReplyCustomKeyboard = true;  // rysuj klawiature od razu
+  aprsReplyCallInput = true;       // klawiatura wpisuje adresata
+  aprsReplyLookupActive = false;
+  aprsReplyLookupDone = false;
+  aprsReplyLookupInfo = "";
+  aprsReplyLookupWantedCall = "";
+  aprsReplyLookupStartMs = 0;
+  aprsReplyLookupDrawn = false;
+  aprsReplyStatusUntilMs = 0;
+  aprsReplyStatusMsg = "";
+  aprsReplyDrawKeyboard();
+}
+
+void aprsReplyDrawPopup() {
+  if (!tftInitialized) return;
+  const bool classic = uiStyleClassic();
+  const uint16_t bg = classic ? TFT_BLACK : UI_COL_BG;
+  const uint16_t card = classic ? TFT_BLACK : UI_COL_CARD;
+  const uint16_t text = classic ? TFT_WHITE : UI_COL_TEXT;
+  const uint16_t dim = classic ? TFT_LIGHTGREY : UI_COL_DIM;
+
+  tft.fillScreen(bg);
+  uiMenuHeader("APRS REPLY");
+
+  // Adresat + przycisk CALL (edytuj znak docelowy)
+  tft.setTextColor(dim, bg);
+  tft.setTextSize(1);
+  tft.setCursor(10, 36);
+  tft.print("DO:");
+  tft.setTextColor(classic ? TFT_YELLOW : UI_COL_ACCENT, bg);
+  tft.setTextSize(2);
+  tft.setCursor(60, 34);
+  String call = aprsReplyPopupCall;
+  if (call.length() > 12) call = call.substring(0, 12);
+  tft.print(call);
+  // Przyciski obok adresata: CALL (edytuj znak) i SZUKAJ (QRZ lookup znaku).
+  tft.fillRoundRect(299, 34, 88, 26, 4, classic ? TFT_BLUE : UI_COL_ACCENT);
+  tft.setTextColor(TFT_WHITE, classic ? TFT_BLUE : UI_COL_ACCENT);
+  tft.setTextSize(1);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString(aprsReplyPopupCall.length() == 0 ? "WPISZ CALL" : "CALL", 343, 47, 1);
+  tft.setTextDatum(TL_DATUM);
+  tft.fillRoundRect(393, 34, 78, 26, 4, classic ? TFT_GREEN : UI_COL_ACCENT2);
+  tft.setTextColor(TFT_BLACK, classic ? TFT_GREEN : UI_COL_ACCENT2);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString("SZUKAJ", 432, 47, 1);
+  tft.setTextDatum(TL_DATUM);
+
+  // Sekcja wyniku wyszukiwania znaku (QRZ lookup). Aktywna tylko w trybie
+  // "SZUKAJ" - nadal mozna wpisac tresc i wyslac wiadomosc do tego znaku.
+  if (aprsReplyLookupActive) {
+    tft.fillRect(10, 64, 460, 30, card);
+    tft.drawRect(10, 64, 460, 30, classic ? TFT_WHITE : UI_COL_FAINT);
+    tft.setTextColor(classic ? TFT_CYAN : UI_COL_ACCENT, card);
+    tft.setTextSize(1);
+    tft.setCursor(16, 70);
+    if (aprsReplyLookupDone) {
+      if (aprsReplyLookupFound) {
+        tft.print(sanitizePolishToAscii(aprsReplyLookupInfo));
+      } else {
+        tft.setTextColor(UI_COL_RED, card);
+        tft.print("Nie znaleziono danych QRZ");
+      }
+    } else {
+      tft.print("Szukanie znaku... " + aprsReplyPopupCall);
+    }
+  }
+
+  // Przyciski szybkiej odpowiedzi (4 w 2 rzedach)
+  const int bw = 200;
+  const int bh = 40;
+  const int bx = (480 - bw) / 2;
+  const int by0 = aprsReplyLookupActive ? 102 : 80;
+  int by = by0;
+  aprsReplyDrawQuick("73!", bx, by, bw, bh); by += bh + 8;
+  aprsReplyDrawQuick("QSL", bx, by, bw, bh); by += bh + 8;
+  aprsReplyDrawQuick("TU", bx, by, bw, bh); by += bh + 8;
+  aprsReplyDrawQuick("CQ", bx, by, bw, bh);
+
+  // Status wyslania (nad przyciskami akcji)
+  if (aprsReplyStatusUntilMs > millis()) {
+    tft.setTextColor(classic ? TFT_GREEN : UI_COL_ACCENT2, bg);
+    tft.setTextSize(1);
+    tft.setCursor(10, 252);
+    tft.print(sanitizePolishToAscii(aprsReplyStatusMsg));
+  }
+
+  // Akcje: wlasny tekst, wyslij (tekst wlasny), HISTORIA rozmowy, zamknij
+  const int aw = 100;
+  const int ah = 28;
+  const int ay = 278;
+  drawFilterTile(20, ay, aw, ah, "TEXT", false);
+  drawFilterTile(130, ay, aw, ah, "SEND", false);
+  drawFilterTile(240, ay, aw, ah, "HISTORIA", false);
+  drawFilterTile(350, ay, aw, ah, "X", false);
+}
+
+// Klawiatura do wlasnego tekstu (zminimalizowana wersja station keyboard).
+// Gdy aprsReplyCallInput = true, klawiatura edytuje ZNAK docelowy
+// (aprsReplyPopupCall) zamiast tresci (aprsReplyCustom).
+void aprsReplyDrawKeyboard() {
+  if (!tftInitialized) return;
+  const bool classic = uiStyleClassic();
+  const uint16_t card = classic ? 0x18E3 : UI_COL_CARD;
+  const uint16_t key = classic ? TFT_DARKGREY : UI_COL_BORDER;
+
+  tft.fillScreen(card);
+  uiMenuHeader(aprsReplyCallInput ? "APRS CALL" : "APRS TEXT");
+
+  // Pole edycji
+  tft.fillRect(20, 40, 440, 34, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(classic ? TFT_YELLOW : UI_COL_ACCENT, TFT_BLACK);
+  tft.setCursor(24, 48);
+  String shown = aprsReplyCallInput ? aprsReplyPopupCall : aprsReplyCustom;
+  if (shown.length() > 22) shown = shown.substring(shown.length() - 22);
+  tft.print(shown);
+  tft.print("_");
+
+  const char* rows[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM .,!?"};
+  const int KW = 32, KH = 26, GAP = 4;
+  int startY[] = {84, 114, 144, 174};
+  for (int r = 0; r < 4; r++) {
+    for (int i = 0; i < (int)strlen(rows[r]); i++) {
+      int x = 20 + i * (KW + GAP);
+      int y = startY[r];
+      uint16_t fill = (r == 0) ? (classic ? TFT_BLUE : UI_COL_ACCENT2) : key;
+      tft.fillRect(x, y, KW, KH, fill);
+      tft.drawRect(x, y, KW, KH, classic ? TFT_WHITE : UI_COL_FAINT);
+      tft.setTextSize(1);
+      tft.setTextColor(classic ? TFT_WHITE : UI_COL_TEXT);
+      tft.setCursor(x + 11, y + 8);
+      tft.print(rows[r][i]);
+    }
+  }
+
+  // Przyciski akcji
+  tft.fillRect(20, 220, 80, 28, TFT_RED);
+  tft.setTextColor(TFT_WHITE); tft.setCursor(34, 228); tft.print("DEL");
+  tft.fillRect(120, 220, 80, 28, TFT_ORANGE);
+  tft.setTextColor(TFT_WHITE); tft.setCursor(140, 228); tft.print("CLR");
+  tft.fillRect(270, 220, 80, 28, TFT_ORANGE);
+  tft.setTextColor(TFT_WHITE); tft.setCursor(290, 228); tft.print("SPC");
+  tft.fillRect(370, 220, 90, 28, TFT_GREEN);
+  tft.setTextColor(TFT_BLACK); tft.setCursor(390, 228); tft.setTextSize(2); tft.print("OK");
+  tft.setTextSize(1);
+}
+
+// Obsluga dotyku popupu odpowiedzi APRS.
+void aprsReplyHandleTouch(uint16_t x, uint16_t y) {
+  const int bw = 200, bh = 40;
+  const int bx = (480 - bw) / 2;
+  int by = 80;
+
+  if (aprsReplyCustomKeyboard) {
+    const char* rows[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM .,!?"};
+    const int KW = 32, KH = 26, GAP = 4;
+    int startY[] = {84, 114, 144, 174};
+    const int maxLen = aprsReplyCallInput ? 9 : 67;   // znak <= 9 (z SSID), tresc <= 67
+    String &buf = aprsReplyCallInput ? aprsReplyPopupCall : aprsReplyCustom;
+    for (int r = 0; r < 4; r++) {
+      for (int i = 0; i < (int)strlen(rows[r]); i++) {
+        int kx = 20 + i * (KW + GAP);
+        int ky = startY[r];
+        if (x >= kx && x <= kx + KW && y >= ky && y <= ky + KH) {
+          char c = rows[r][i];
+          if (c != ' ' && buf.length() < maxLen) buf += c;
+          else if (c == ' ' && buf.length() < maxLen) buf += ' ';
+          aprsReplyDrawKeyboard();
+          return;
+        }
+      }
+    }
+    if (x >= 20 && x <= 100 && y >= 220 && y <= 248) {  // DEL
+      if (buf.length() > 0) buf.remove(buf.length() - 1);
+      aprsReplyDrawKeyboard();
+      return;
+    }
+    if (x >= 120 && x <= 200 && y >= 220 && y <= 248) {  // CLR
+      buf = "";
+      aprsReplyDrawKeyboard();
+      return;
+    }
+    if (x >= 270 && x <= 350 && y >= 220 && y <= 248) {  // SPC
+      if (buf.length() < maxLen) buf += ' ';
+      aprsReplyDrawKeyboard();
+      return;
+    }
+    if (x >= 370 && x <= 460 && y >= 220 && y <= 248) {  // OK
+      if (aprsReplyCallInput) {
+        // Konczeniu edycji znaku towarzyszy walidacja: pusty znak -> wroc do
+        // popupu z prozba o wpisanie (nie wysylaj). Poprawne -> popup reply.
+        aprsReplyCallInput = false;
+        aprsReplyCustomKeyboard = false;
+        aprsReplyDrawPopup();
+        return;
+      }
+      aprsReplyCustomKeyboard = false;
+      aprsReplyDrawPopup();
+      return;
+    }
+    return;
+  }
+
+  // Szybkie odpowiedzi
+  const char *quick[4] = {"73!", "QSL", "TU", "CQ"};
+  for (int i = 0; i < 4; i++) {
+    int qx = bx;
+    int qy = by + i * (bh + 8);
+    if (x >= qx && x <= qx + bw && y >= qy && y <= qy + bh) {
+      if (sendAprsMessage(aprsReplyPopupCall, quick[i])) {
+        aprsReplyStatusMsg = "Wyslano: " + String(quick[i]);
+      } else {
+        aprsReplyStatusMsg = "Blad wysylania (APRS-IS offline?)";
+      }
+      aprsReplyStatusUntilMs = millis() + 3000;
+      aprsReplyDrawPopup();
+      return;
+    }
+  }
+
+  // Akcje
+  if (x >= 299 && x <= 387 && y >= 34 && y <= 60) {  // CALL -> edycja znaku
+    aprsReplyCustomKeyboard = true;
+    aprsReplyCallInput = true;
+    aprsReplyDrawKeyboard();
+    return;
+  }
+  if (x >= 393 && x <= 471 && y >= 34 && y <= 60) {  // SZUKAJ -> QRZ lookup znaku
+    String call = aprsReplyPopupCall;
+    call.trim();
+    call.toUpperCase();
+    if (call.length() == 0) {
+      aprsReplyStatusMsg = "Najpierw wpisz znak (CALL)";
+      aprsReplyStatusUntilMs = millis() + 3000;
+      aprsReplyDrawPopup();
+      return;
+    }
+    aprsReplyPopupCall = call;
+    aprsReplyLookupActive = true;
+    aprsReplyLookupDone = false;
+    aprsReplyLookupFound = false;
+    aprsReplyLookupInfo = "";
+    aprsReplyLookupDrawn = false;
+    // Tryb async jak w POTA: dodajemy znak do wspolnej kolejki QRZ, ktora
+    // loopTask obsluguje w tle (callook, a przy niepowodzeniu fallback do
+    // pelnego lancucha QRZ.com/HamDB dla tego znaku). Popup rysuje
+    // "Szukanie znaku..." a wynik pojawi sie, gdy loopTask zapisze wpis
+    // w qrzCache (sprawdzamy to cyklicznie w uiTaskLoop).
+    aprsReplyLookupWantedCall = call;
+    aprsReplyLookupStartMs = millis();
+    enqueueQrzLookup(call);
+    // Bezposrednio sprawdz, czy moze juz jest w cache (szybka odpowiedz).
+    String lGrid, lCountry, lName, lEmail, lQth;
+    double lLat = 0.0, lLon = 0.0;
+    bool lHasLatLon = false;
+    if (getQrzCacheFresh(call, lGrid, lCountry, lName, lEmail, lQth, lLat, lLon, lHasLatLon, QRZ_CACHE_TTL_MS, nullptr)) {
+      aprsReplyLookupDone = true;
+      aprsReplyLookupFound = true;
+      aprsReplyLookupInfo = call;
+      if (lName.length() > 0) aprsReplyLookupInfo += "  " + lName;
+      if (lQth.length() > 0) aprsReplyLookupInfo += " / " + lQth;
+      if (lGrid.length() >= 4) aprsReplyLookupInfo += "  [" + lGrid + "]";
+      if (aprsReplyLookupInfo.length() > 52) aprsReplyLookupInfo = aprsReplyLookupInfo.substring(0, 52);
+    } else if (isQrzCacheKnownMissing(call, QRZ_NEGATIVE_TTL_MS)) {
+      // Negatywny wpis w cache - nie pytamy w kolko, od razu wynik.
+      aprsReplyLookupDone = true;
+      aprsReplyLookupFound = false;
+    }
+    // Jesli wynik mamy juz tutaj (cache-hit), popup ponizej rysuje go od razu;
+    // nie potrzeba drugiego redrawu z uiTaskLoop (flaga Drawn).
+    if (aprsReplyLookupDone) aprsReplyLookupDrawn = true;
+    aprsReplyDrawPopup();
+    return;
+  }
+  if (x >= 20 && x <= 120 && y >= 278 && y <= 306) {  // TEXT -> klawiatura
+    aprsReplyCustomKeyboard = true;
+    aprsReplyCallInput = false;
+    aprsReplyDrawKeyboard();
+    return;
+  }
+  if (x >= 130 && x <= 230 && y >= 278 && y <= 306) {  // SEND
+    if (aprsReplyCustom.length() > 0) {
+      if (sendAprsMessage(aprsReplyPopupCall, aprsReplyCustom)) {
+        aprsReplyStatusMsg = "Wyslano: " + aprsReplyCustom;
+      } else {
+        aprsReplyStatusMsg = "Blad wysylania (APRS-IS offline?)";
+      }
+      aprsReplyStatusUntilMs = millis() + 3000;
+      aprsReplyCustom = "";
+      aprsReplyDrawPopup();
+    }
+    return;
+  }
+  if (x >= 240 && x <= 340 && y >= 278 && y <= 306) {  // HISTORIA -> rozmowa ze znakiem
+    // Zachowaj popup REPLY, by po zamknieciu historii do niego wrocic.
+    aprsMsgHistoryReturnToReply = true;
+    aprsMsgHistoryWasAlert = false;
+    aprsMsgHistoryHadPrevScreen = false;
+    aprsReplyHistoryFilter = aprsReplyPopupCall;
+    aprsReplyHistoryFilter.trim();
+    aprsReplyHistoryFilter.toUpperCase();
+    aprsReplyPopupActive = false;
+    aprsMsgHistoryScroll = 0;
+    aprsMsgHistoryActive = true;
+    drawAprsHistoryScreen();
+    return;
+  }
+  if (x >= 350 && x <= 450 && y >= 278 && y <= 306) {  // X -> zamknij
+    aprsReplyPopupActive = false;
+    aprsReplyCustomKeyboard = false;
+    aprsReplyCustom = "";
+    aprsReplyStatusUntilMs = 0;
+    aprsReplyLookupActive = false;
+    aprsReplyLookupDone = false;
+    aprsReplyLookupWantedCall = "";
+    aprsReplyLookupStartMs = 0;
+    aprsReplyHistoryFilter = "";
+    if (aprsReplyReturnToMenu) {
+      // Zamkniecie popupu otwartego z menu APRS Setting -> wroc do tego menu.
+      aprsReplyReturnToMenu = false;
+      inMenu = true;
+      drawAprsSortMenu();
+    } else if (aprsReplyFromAlert) {
+      aprsReplyFromAlert = false;
+      ALERT_Screen(aprsAlertScreenStation);
+    } else {
+      drawScreen(currentScreen);
+    }
     return;
   }
 }
@@ -8870,11 +10875,13 @@ void drawHamalertFilterMenu() {
     }
   }
 
-  const int closeW = 100;
-  const int closeH = 26;
-  const int closeX = (480 - closeW) / 2;
-  const int closeY = 210;
-  drawFilterTile(closeX, closeY, closeW, closeH, "CLOSE", false);
+  const int bottomW = 140;
+  const int bottomH = 26;
+  const int bottomGap = 20;
+  const int bottomX = (480 - (2 * bottomW + bottomGap)) / 2;
+  const int bottomY = 210;
+  drawFilterTile(bottomX, bottomY, bottomW, bottomH, "CZYSZCZENIE", false);
+  drawFilterTile(bottomX + bottomW + bottomGap, bottomY, bottomW, bottomH, "CLOSE", false);
 }
 
 void handleScreen8MenuTouch(uint16_t x, uint16_t y) {
@@ -8913,11 +10920,18 @@ void handleScreen8MenuTouch(uint16_t x, uint16_t y) {
     }
   }
 
-  const int closeW = 100;
-  const int closeH = 26;
-  const int closeX = (480 - closeW) / 2;
-  const int closeY = 210;
-  if (isPointInRect(x, y, closeX, closeY, closeW, closeH)) {
+  const int bottomW = 140;
+  const int bottomH = 26;
+  const int bottomGap = 20;
+  const int bottomX = (480 - (2 * bottomW + bottomGap)) / 2;
+  const int bottomY = 210;
+  if (isPointInRect(x, y, bottomX, bottomY, bottomW, bottomH)) {
+    clearHamalertSpots();
+    inMenu = false;
+    drawScreen(SCREEN_HAMALERT_CLUSTER);
+    return;
+  }
+  if (isPointInRect(x, y, bottomX + bottomW + bottomGap, bottomY, bottomW, bottomH)) {
     inMenu = false;
     drawScreen(SCREEN_HAMALERT_CLUSTER);
     return;
@@ -9264,19 +11278,21 @@ void drawBrightnessMenu() {
                    langCodes[i], tftLanguage == (uint8_t)i);
   }
 
-  const int btnW = 86;
+  const int btnW = 73;
   const int btnH = 26;
   const int btnY = 190;
-  const int btnGap = 7;
+  const int btnGap = 5;
   const int saveX = 11;
   const int defaultX = saveX + btnW + btnGap;
   const int saverX = defaultX + btnW + btnGap;
   const int calibX = saverX + btnW + btnGap;
-  const int closeX = calibX + btnW + btnGap;
+  const int battX = calibX + btnW + btnGap;
+  const int closeX = battX + btnW + btnGap;
   drawFilterTile(saveX, btnY, btnW, btnH, tr(TR_SAVE), false);
   drawFilterTile(defaultX, btnY, btnW, btnH, tr(TR_DEFAULT), false);
   drawFilterTile(saverX, btnY, btnW, btnH, trStr("USPIENIE","SLEEP","SCHLAFEN","VEILLE","SUENO","SON"), false);
-  drawFilterTile(calibX, btnY, btnW, btnH, trStr("KALIBRACJA","CALIBRATION","KALIBRIERUNG","CALIBRATION","CALIBRACION","KALIBROVKA"), false);
+  drawFilterTile(calibX, btnY, btnW, btnH, trStr("DOTYK","TOUCH","TOUCH","TOUCH","TACTIL","TOUCH"), false);
+  drawFilterTile(battX, btnY, btnW, btnH, trStr("BATERIA","BATTERY","BATTERIE","BATTERIE","BATERIA","BATAREYA"), false);
   drawFilterTile(closeX, btnY, btnW, btnH, tr(TR_CLOSE), false);
 }
 
@@ -9421,23 +11437,55 @@ void setThemeFromTouch(uint16_t x) {
 }
 
 void handleTouchCalibrationTouch(int16_t rawX, int16_t rawY, uint16_t x, uint16_t y, bool isNewTap) {
-  if (!touchCalActive || !isNewTap) {
+  if (!touchCalActive) {
     return;
   }
 
+  // Ekran podsumowania zamykamy po nowym dotknieciu (bez zbierania probek).
+  if (isNewTap && touchCalStep >= 4) {
+    touchCalActive = false;
+    drawBrightnessMenu();
+    return;
+  }
+
+  // Kazdy krok kalibracji zbiera usredniona probke z przytrzymanego palca.
+  // Nowe dotkniecie (isNewTap) zaczyna nowa akumulacje; miedzy krokami czekamy
+  // na podniesienie palca (touchCalTapLocked blokuje probki do nastepnego tapa).
+  if (isNewTap) {
+    touchCalTapLocked = false;
+    touchCalSampleCount = 0;
+    touchCalSampleSumX = 0;
+    touchCalSampleSumY = 0;
+  }
+  if (touchCalTapLocked) {
+    return;
+  }
+
+  const int CAL_TAP_SAMPLES = 6;
+  touchCalSampleCount++;
+  touchCalSampleSumX += rawX;
+  touchCalSampleSumY += rawY;
+  if (touchCalSampleCount < CAL_TAP_SAMPLES) {
+    return; // czekaj, az palec sie ustabilizuje (kolejne wywolania petli)
+  }
+
+  int16_t avgX = touchCalSampleSumX / touchCalSampleCount;
+  int16_t avgY = touchCalSampleSumY / touchCalSampleCount;
+  touchCalTapLocked = true; // krok gotowy; nastepny po nowym dotknieciu
+
   if (touchCalStep == 0) {
-    // Target 1: lewy gĂłrny (20, 20)
-    touchCalRawX1 = rawX;
-    touchCalRawY1 = rawY;
+    // Target 1: lewy gorny (20, 20)
+    touchCalRawX1 = avgX;
+    touchCalRawY1 = avgY;
     touchCalStep = 1;
     drawTouchCalibrationScreen();
     return;
   }
 
   if (touchCalStep == 1) {
-    // Target 2: prawy gĂłrny (300, 20)
-    touchCalRawX2 = rawX;
-    touchCalRawY2 = rawY;
+    // Target 2: prawy gorny (300, 20)
+    touchCalRawX2 = avgX;
+    touchCalRawY2 = avgY;
     touchCalStep = 2;
     drawTouchCalibrationScreen();
     return;
@@ -9445,8 +11493,8 @@ void handleTouchCalibrationTouch(int16_t rawX, int16_t rawY, uint16_t x, uint16_
 
   if (touchCalStep == 2) {
     // Target 3: prawy dolny (300, 220)
-    touchCalRawX3 = rawX;
-    touchCalRawY3 = rawY;
+    touchCalRawX3 = avgX;
+    touchCalRawY3 = avgY;
     touchCalStep = 3;
     drawTouchCalibrationScreen();
     return;
@@ -9454,40 +11502,40 @@ void handleTouchCalibrationTouch(int16_t rawX, int16_t rawY, uint16_t x, uint16_
 
   if (touchCalStep == 3) {
     // Target 4: lewy dolny (20, 220)
-    touchCalRawX4 = rawX;
-    touchCalRawY4 = rawY;
-    
+    touchCalRawX4 = avgX;
+    touchCalRawY4 = avgY;
+
     // Wszystkie 4 punkty zebrane - oblicz parametry
-    // Min/Max ze wszystkich 4 punktĂłw surowych
+    // Min/Max ze wszystkich 4 punktow surowych
     touchCalNewXMin = min(min(touchCalRawX1, touchCalRawX2), min(touchCalRawX3, touchCalRawX4));
     touchCalNewXMax = max(max(touchCalRawX1, touchCalRawX2), max(touchCalRawX3, touchCalRawX4));
     touchCalNewYMin = min(min(touchCalRawY1, touchCalRawY2), min(touchCalRawY3, touchCalRawY4));
     touchCalNewYMax = max(max(touchCalRawY1, touchCalRawY2), max(touchCalRawY3, touchCalRawY4));
-    
-    // Wykryj swap: porĂłwnaj rozpiÄ™toĹ›Ä‡ surowych wartoĹ›ci
-    // Targets rozciÄ…gajÄ… siÄ™ w X: 20-300 (280px) i Y: 20-220 (200px)
-    // JeĹ›li deltaRawY > deltaRawX, osie sÄ… zamienione
+
+    // Wykryj swap: porownaj rozpietosc surowych wartosci
+    // Targets rozciagaja sie w X: 20-300 (280px) i Y: 20-220 (200px)
+    // Jesli deltaRawY > deltaRawX, osie sa zamienione
     int deltaRawX = touchCalNewXMax - touchCalNewXMin;
     int deltaRawY = touchCalNewYMax - touchCalNewYMin;
     touchSwapXY = (deltaRawY > deltaRawX);
-    
-    // Wykryj odwrĂłcenie osi
-    // PorĂłwnaj punkt 1 (gĂłra-lewo) z punktem 3 (dĂłĹ‚-prawo)
+
+    // Wykryj odwrocenie osi
+    // Porownaj punkt 1 (gora-lewo) z punktem 3 (dol-prawo)
     int16_t x1 = touchCalRawX1;
     int16_t y1 = touchCalRawY1;
     int16_t x3 = touchCalRawX3;
     int16_t y3 = touchCalRawY3;
-    
-    // JeĹ›li osie sÄ… zamienione, swap wspĂłĹ‚rzÄ™dne przed sprawdzeniem kierunku
+
+    // Jesli osie sa zamienione, swap wspolrzedne przed sprawdzeniem kierunku
     if (touchSwapXY) {
       int16_t tmp = x1; x1 = y1; y1 = tmp;
       tmp = x3; x3 = y3; y3 = tmp;
     }
-    
+
     // Target 1 (20,20) -> Target 3 (300,220): oczekujemy x3 > x1 i y3 > y1
     touchInvertX = (x3 < x1);
     touchInvertY = (y3 < y1);
-    
+
     // Zastosuj wynik kalibracji i zapisz do NVS (trwale).
     touchXMin = touchCalNewXMin;
     touchXMax = touchCalNewXMax;
@@ -9497,13 +11545,6 @@ void handleTouchCalibrationTouch(int16_t rawX, int16_t rawY, uint16_t x, uint16_
 
     touchCalStep = 4;
     drawTouchCalibrationScreen();
-    return;
-  }
-
-  if (touchCalStep >= 4) {
-    // Dotkniecie zamyka ekran kalibracji (wynik zostal juz zapisany).
-    touchCalActive = false;
-    drawBrightnessMenu();
     return;
   }
 }
@@ -9567,15 +11608,16 @@ void handleBrightnessMenuTouch(uint16_t x, uint16_t y, bool isNewTap) {
     return;
   }
 
-  const int btnW = 86;
+  const int btnW = 73;
   const int btnH = 26;
   const int btnY = 190;
-  const int btnGap = 7;
+  const int btnGap = 5;
   const int saveX = 11;
   const int defaultX = saveX + btnW + btnGap;
   const int saverX = defaultX + btnW + btnGap;
   const int calibX = saverX + btnW + btnGap;
-  const int closeX = calibX + btnW + btnGap;
+  const int battX = calibX + btnW + btnGap;
+  const int closeX = battX + btnW + btnGap;
 
   // Przełącznik "Auto noc" - WLACZ / WYLACZ (02.11.2026)
   const int nightTileW = 130;
@@ -9627,6 +11669,7 @@ void handleBrightnessMenuTouch(uint16_t x, uint16_t y, bool isNewTap) {
   if (isPointInRect(x, y, saverX, btnY, btnW, btnH)) {
     brightnessMenuActive = false;  // Zamknij menu jasnoĹ›ci
     screenSleepMenuActive = true;
+    screenSleepMenuTimeoutMin = screenSleepTimeoutMin; // pokaz aktualna wartosc
     drawScreenSleepMenu();
     return;
   }
@@ -9634,6 +11677,130 @@ void handleBrightnessMenuTouch(uint16_t x, uint16_t y, bool isNewTap) {
   // Kafelka KALIBRACJA - uruchom kalibracje ekranu dotykowego.
   if (isPointInRect(x, y, calibX, btnY, btnW, btnH)) {
     startTouchCalibration();
+    return;
+  }
+
+  // Kafelka BATERIA - otwórz menu kalibracji pomiaru napięcia (B2).
+  if (isPointInRect(x, y, battX, btnY, btnW, btnH)) {
+    batteryCalTempOffset = batteryVoltOffset;
+    batteryCalTempDiv = batteryDividerCal;
+    batteryCalMenuActive = true;
+    batteryCalMenuOpenedMs = millis();
+    drawBatteryCalMenu();
+    return;
+  }
+}
+
+// ===== Menu kalibracji baterii (B2) =====
+// Dostepne z menu jasnosci (przycisk BATERIA). Pokazuje zywy pomiar napiecia
+// oraz pozwala korygowac offset [V] i mnoznik dzielnika. Zapis sluzy od razu
+// (dla ulatwienia) na przyciskach '+/-'; SAVE zapisuje do NVS i zamyka,
+// ANULUJ przywraca poprzednie wartosci.
+void drawBatteryCalMenu() {
+  tft.fillScreen(TFT_BLACK);
+  uiMenuHeader("KALIBRACJA BATERII");
+
+  tft.setTextColor(TFT_LIGHTGREY);
+  tft.setTextSize(1);
+  tft.setCursor(10, 50);
+  tft.setTextColor(TFT_WHITE);
+  tft.setCursor(10, 66);
+  tft.print("Pomiar:");
+  tft.setCursor(10, 86);
+  tft.print("Offset:");
+  tft.setCursor(10, 106);
+  tft.print("Dzielnik:");
+  tft.setCursor(10, 126);
+  tft.print("Obliczone V:");
+
+  #ifdef BATTERY_MONITORING_ENABLED
+  // Swiezy pomiar; batteryVoltage moga byc staty miedzy odswiezeniami, wiec
+  // przeliczenie na z zycia robimy uzywajac aktualnych temp.
+  float raw = readBatteryVoltageRaw();
+  #else
+  float raw = 0.0f;
+  #endif
+
+  tft.setTextColor(TFT_YELLOW);
+  tft.setCursor(130, 66);
+  tft.print(raw, 3);
+  tft.print(" V (surowy)");
+
+  tft.setTextColor(TFT_YELLOW);
+  tft.setCursor(130, 86);
+  char offStr[16];
+  snprintf(offStr, sizeof(offStr), "%+.3f V", batteryCalTempOffset);
+  tft.print(offStr);
+
+  tft.setTextColor(TFT_YELLOW);
+  tft.setCursor(130, 106);
+  tft.print(batteryCalTempDiv, 4);
+
+  float calcV = raw * batteryCalTempDiv + batteryCalTempOffset;
+  tft.setTextColor(TFT_RADIO_ORANGE);
+  tft.setCursor(130, 126);
+  tft.print(calcV, 3);
+  tft.print(" V");
+
+  // Przyciski korekty - Offset
+  const int bw = 130, bh = 32, gy = 12;
+  const int oy = 160;
+  drawFilterTile(10, oy, bw, bh, "OFFSET -0.01", false);
+  drawFilterTile(10 + bw + gy, oy, bw, bh, "OFFSET +0.01", false);
+  drawFilterTile(10 + (bw + gy) * 2, oy, bw, bh, "OFFSET -1", false);
+  const int oy2 = oy + bh + 8;
+  drawFilterTile(10, oy2, bw, bh, "OFFSET +1", false);
+
+  // Przyciski korekty - Dzielnik
+  const int dy = oy2 + bh + 10;
+  const int dw = 130, dh = 32;
+  drawFilterTile(10, dy, dw, dh, "DZIEL x0.99", false);
+  drawFilterTile(10 + dw + gy, dy, dw, dh, "DZIEL x1.01", false);
+
+  // Dolny rzad: ZAPISZ / ANULUJ
+  const int saveW = 100, saveH = 34;
+  const int saveY = 270;
+  const int startXs = (480 - (2 * saveW + 20)) / 2;
+  drawFilterTile(startXs, saveY, saveW, saveH, "ZAPISZ", false);
+  drawFilterTile(startXs + saveW + 20, saveY, saveW, saveH, "ANULUJ", false);
+}
+
+void handleBatteryCalMenuTouch(uint16_t x, uint16_t y, bool isNewTap) {
+  (void)isNewTap;
+  if (millis() - batteryCalMenuOpenedMs < 400) return;
+
+  const int bw = 130, bh = 32, gy = 12;
+  const int oy = 160;
+  if (isPointInRect(x, y, 10, oy, bw, bh)) { batteryCalTempOffset -= 0.01f; drawBatteryCalMenu(); return; }
+  if (isPointInRect(x, y, 10 + bw + gy, oy, bw, bh)) { batteryCalTempOffset += 0.01f; drawBatteryCalMenu(); return; }
+  if (isPointInRect(x, y, 10 + (bw + gy) * 2, oy, bw, bh)) { batteryCalTempOffset -= 1.0f; drawBatteryCalMenu(); return; }
+  const int oy2 = oy + bh + 8;
+  if (isPointInRect(x, y, 10, oy2, bw, bh)) { batteryCalTempOffset += 1.0f; drawBatteryCalMenu(); return; }
+
+  const int dy = oy2 + bh + 10;
+  const int dw = 130, dh = 32;
+  if (isPointInRect(x, y, 10, dy, dw, dh)) { batteryCalTempDiv *= 0.99f; drawBatteryCalMenu(); return; }
+  if (isPointInRect(x, y, 10 + dw + gy, dy, dw, dh)) { batteryCalTempDiv *= 1.01f; drawBatteryCalMenu(); return; }
+
+  // Zabezpieczenie zakresow
+  if (batteryCalTempDiv < 0.5f) batteryCalTempDiv = 0.5f;
+  if (batteryCalTempDiv > 2.0f) batteryCalTempDiv = 2.0f;
+  if (batteryCalTempOffset < -1.0f) batteryCalTempOffset = -1.0f;
+  if (batteryCalTempOffset > 1.0f) batteryCalTempOffset = 1.0f;
+
+  const int saveW = 100, saveH = 34, saveY = 270;
+  const int startXs = (480 - (2 * saveW + 20)) / 2;
+  if (isPointInRect(x, y, startXs, saveY, saveW, saveH)) {
+    batteryDividerCal = batteryCalTempDiv;
+    batteryVoltOffset = batteryCalTempOffset;
+    savePreferences();
+    batteryCalMenuActive = false;
+    drawBrightnessMenu();
+    return;
+  }
+  if (isPointInRect(x, y, startXs + saveW + 20, saveY, saveW, saveH)) {
+    batteryCalMenuActive = false;
+    drawBrightnessMenu();
     return;
   }
 }
@@ -9849,9 +12016,20 @@ static void drawClockColorPreview() {
 // Odswiezenie bez fillScreen - uzywane podczas przeciagania suwakow (bez migotania).
 static void redrawClockColorControls() {
   drawClockColorPreview();
-  drawHsvSlider(120, 0, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
-  drawHsvSlider(160, 1, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
-  drawHsvSlider(200, 2, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
+  drawHsvSlider(104, 0, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
+  drawHsvSlider(138, 1, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
+  drawHsvSlider(172, 2, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
+}
+
+static String clockModeLabel() {
+  switch (clockColorMode) {
+    case CLOCK_COLOR_MIX:         return sanitizePolishToAscii(String(tr(TR_CLOCK_MODE_MIX)));
+    case CLOCK_COLOR_RAINBOW:     return sanitizePolishToAscii(String(tr(TR_CLOCK_MODE_RAINBOW)));
+    case CLOCK_COLOR_TIME_OF_DAY: return sanitizePolishToAscii(String(tr(TR_CLOCK_MODE_TIME_OF_DAY)));
+    case CLOCK_COLOR_RANDOM_HOUR: return sanitizePolishToAscii(String(tr(TR_CLOCK_MODE_RANDOM)));
+    case CLOCK_COLOR_BREATH:      return sanitizePolishToAscii(String(tr(TR_CLOCK_MODE_BREATH)));
+    default:                      return sanitizePolishToAscii(String(tr(TR_CLOCK_MODE_FIXED)));
+  }
 }
 
 void drawClockColorMenu() {
@@ -9860,24 +12038,33 @@ void drawClockColorMenu() {
 
   drawClockColorPreview();
 
-  const int hueY = 120, satY = 160, valY = 200;
+  const int hueY = 104, satY = 138, valY = 172;
   tft.setTextSize(1);
   tft.setTextColor(TFT_LIGHTGREY);
-  tft.setCursor(10, hueY - 14);
+  tft.setCursor(10, hueY - 12);
   tft.print(sanitizePolishToAscii(String(tr(TR_HUE))));
-  tft.setCursor(10, satY - 14);
+  tft.setCursor(10, satY - 12);
   tft.print(sanitizePolishToAscii(String(tr(TR_SATURATION))));
-  tft.setCursor(10, valY - 14);
+  tft.setCursor(10, valY - 12);
   tft.print(sanitizePolishToAscii(String(tr(TR_VALUE))));
   drawHsvSlider(hueY, 0, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
   drawHsvSlider(satY, 1, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
   drawHsvSlider(valY, 2, clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
 
-  const int btnW = 110, btnH = 28, btnY = 250, gap = 15;
+  const int btnW = 110, btnH = 26, btnY = 206, gap = 15;
   const int saveX = 15, defX = saveX + btnW + gap, closeX = defX + btnW + gap;
   drawFilterTile(saveX, btnY, btnW, btnH, tr(TR_SAVE), false);
   drawFilterTile(defX, btnY, btnW, btnH, tr(TR_DEFAULT), false);
   drawFilterTile(closeX, btnY, btnW, btnH, tr(TR_CLOSE), false);
+
+  // TRYB (cykliczny przez 6 trybow) - pelna szerokosc.
+  char modeLbl[40];
+  snprintf(modeLbl, sizeof(modeLbl), "%s: %s",
+           sanitizePolishToAscii(String(tr(TR_CLOCK_MODE))).c_str(), clockModeLabel());
+  drawFilterTile(15, 240, 450, 20, modeLbl, true);
+
+  // MIX SMOOTH - plynne przejscie koloru w trybie MIX (pozycja 1).
+  drawFilterTile(15, 266, 450, 20, clockMixSmooth ? "MIX SMOOTH: ON" : "MIX SMOOTH: OFF", clockMixSmooth);
 }
 
 void openClockColorMenu() {
@@ -9905,7 +12092,7 @@ void handleClockColorMenuTouch(uint16_t x, uint16_t y, bool isNewTap) {
   }
 
   const int sx = 40, sw = 400, sh = 14;
-  const int hueY = 120, satY = 160, valY = 200;
+  const int hueY = 104, satY = 138, valY = 172;
 
   if (y >= hueY - 6 && y <= hueY + sh + 6) {
     clockColorMenuHue = constrain((int)((long)(x - sx) * 255 / (sw - 1)), 0, 255);
@@ -9924,10 +12111,51 @@ void handleClockColorMenuTouch(uint16_t x, uint16_t y, bool isNewTap) {
     return;
   }
 
-  const int btnW = 110, btnH = 28, btnY = 250, gap = 15;
+  // TRYB (cykliczny STALY->MIX->TECZA->PORA DNIA->LOSOWY->ODDYCHANIE).
+  if (isPointInRect(x, y, 15, 240, 450, 20)) {
+    clockColorMode = (clockColorMode + 1) % 6;
+    clockColorMixActive = (clockColorMode == CLOCK_COLOR_MIX);
+    clockRainbowActive = (clockColorMode == CLOCK_COLOR_RAINBOW);
+    lastMixClockMinute = -1;
+    lastRandomHour = -1;
+    if (clockColorMode == CLOCK_COLOR_MIX) {
+      uint16_t cur = clockDigitsColor;
+      clockColorMixIndex = 0;
+      for (int i = 0; i < (int)CLOCK_MIX_COUNT; i++) {
+        if (CLOCK_MIX_PALETTE[i] == cur) { clockColorMixIndex = i; break; }
+      }
+      if (clockMixSmooth) {
+        clockMixBlendFrom = clockColorMixIndex;
+        clockMixBlendTo = (clockColorMixIndex + 1) % (int)CLOCK_MIX_COUNT;
+        clockMixSwitchedAtMs = millis();
+      }
+    }
+    // Podglad koloru w menu odpowiada trybowi (aby nie mylil). Dla ODDYCHANIA
+    // zostawiamy biezacy kolor (pulsuje jasnoscia wokol niego).
+    clockDigitsColor = (clockColorMode == CLOCK_COLOR_FIXED || clockColorMode == CLOCK_COLOR_MIX)
+                         ? hsv565(clockColorMenuHue, clockColorMenuSat, clockColorMenuVal)
+                         : (clockColorMode == CLOCK_COLOR_TIME_OF_DAY ? clockTimeOfDayColor() : clockDigitsColor);
+    savePreferences();
+    drawClockColorMenu();
+    return;
+  }
+
+  // MIX SMOOTH (plynne przejscie, pozycja 1).
+  if (isPointInRect(x, y, 15, 266, 450, 20)) {
+    clockMixSmooth = !clockMixSmooth;
+    savePreferences();
+    drawClockColorMenu();
+    return;
+  }
+
+  const int btnW = 110, btnH = 26, btnY = 206, gap = 15;
   const int saveX = 15, defX = saveX + btnW + gap, closeX = defX + btnW + gap;
 
   if (isPointInRect(x, y, saveX, btnY, btnW, btnH)) {
+    // Zapisanie recznie wybranego koloru ustawia tryb STALY.
+    clockColorMode = CLOCK_COLOR_FIXED;
+    clockColorMixActive = false;
+    clockRainbowActive = false;
     clockDigitsColor = hsv565(clockColorMenuHue, clockColorMenuSat, clockColorMenuVal);
     savePreferences();
     clockColorMenuActive = false;
@@ -9938,6 +12166,9 @@ void handleClockColorMenuTouch(uint16_t x, uint16_t y, bool isNewTap) {
   }
   if (isPointInRect(x, y, defX, btnY, btnW, btnH)) {
     clockDigitsColor = 0xFFFF;  // domyslny bialy (jak czcionka na poczatku bootu)
+    clockColorMode = CLOCK_COLOR_FIXED;
+    clockColorMixActive = false;
+    clockRainbowActive = false;
     clockColorMenuHue = 42;
     clockColorMenuSat = 100;
     clockColorMenuVal = 100;
@@ -10104,6 +12335,20 @@ void alarmStopMelody() {
 // Automat stanu "pip-pip-pip" bez blokowania. Dzieli pin z alarmem, wiec gdy
 // alarm dzwoni, beep jest wstrzymywany (alarm ma priorytet).
 
+// Ton APRS beep: przesuwa czestotliwosc o oktawy tak samo jak alarmTone(),
+// zeby melodie trafialy w pasmo rezonansu piezo (2-4 kHz, BUZZER_OCTAVE_UP).
+// Nut juz bedacych w pasmie (>=2000 Hz, np. domyslne 2000 Hz) nie ruszamy,
+// zeby nie wyjechac poza gorne pasmo piezo (2000<<2 = 8000 Hz -> zle).
+static void aprsBeepTone(uint32_t freq, uint32_t duty) {
+#if BUZZER_OCTAVE_UP
+  if (freq && freq < 2000) freq = (uint32_t)freq << BUZZER_OCTAVE_UP;
+#endif
+  // Suwak glosnosci APRS w menu (aprsBeepVolume) steruje wypelnieniem LEDC dla
+  // domyslnej duty; jawne duty z APRS_NOTE_D pozostaje bez zmian.
+  if (duty == APRS_BEEP_DUTY) duty = (uint32_t)aprsBeepVolume;
+  buzzerRawTone(freq, duty);
+}
+
 // Uruchamia sekwencje pipniec (wolane przy alercie APRS). Nie startuje, gdy
 // alarm wlasnie dzwoni ani w krotkim oknie po jego wyciszeniu (alarm ma priorytet).
 void aprsBeepPlay() {
@@ -10118,12 +12363,152 @@ void aprsBeepPlay() {
   aprsBeepActive = true;
   aprsBeepStep = 0;
   aprsBeepToneOn = true;
+  aprsBeepSeqTotal = 0;              // brak sekwencji -> update gra domyslne pip-pip
+  aprsBeepSeqPtr = 0;
   aprsBeepPhaseUntilMs = millis() + APRS_BEEP_ON_MS;
-  buzzerRawTone(APRS_BEEP_FREQ, APRS_BEEP_DUTY);
+  aprsBeepTone(APRS_BEEP_FREQ, APRS_BEEP_DUTY);
 #endif
 }
 
-// Wolane z petli glownej - wystawia kolejne pipniecia.
+// Sekwencja sygnalu APRS wg typu stacji. Kazda krotka melodia odtwarzana jest
+// nieblokujaco przez aprsBeepUpdate(): ton, pauza, ton, ...
+struct AprsBeepNote {
+  uint16_t freq;   // Hz; 0 = pauza (cisza)
+  uint16_t ms;     // czas trwania
+  uint8_t duty;    // wypelnienie LEDC (10 bitow; 0 = auto/domyslne)
+};
+
+#define APRS_NOTE(f, m)            { (uint16_t)(f), (uint16_t)(m), 0 }
+#define APRS_NOTE_D(f, m, d)       { (uint16_t)(f), (uint16_t)(m), (uint8_t)(d) }
+#define APRSNOTE_END               { 0, 0, 0 }
+
+// Wolane z petli glownej - wystawia kolejna nute sekwencji.
+struct AprsBeepSeq {
+  const AprsBeepNote *notes;
+  uint8_t count;
+};
+
+// Domino: rozpoznanie po symbolu (getAPRSSymbolShort). Sygnaly dobrane tak, by
+// sie rozroznialy sluchowo: niska/glucha, podwojne, trojki, "policyjne" itd.
+// Wszystkie utrzymuja sie w pasie rezonansu piezo (2-4 kHz, patrz BUZZER_OCTAVE_UP).
+static const AprsBeepNote notesHouse[] = {
+  APRS_NOTE(392, 60), APRS_NOTE(523, 60), APRS_NOTE(659, 60),   // "dom: idz w gore" C-E-G
+  APRSNOTE_END
+};
+static const AprsBeepNote notesCar[] = {
+  APRS_NOTE(880, 90), APRS_NOTE(880, 90), APRS_NOTE(392, 160),  // "mobil: du-du-duuu"
+  APRSNOTE_END
+};
+static const AprsBeepNote notesHuman[] = {
+  APRS_NOTE(660, 70), APRS_NOTE(660, 70), APRS_NOTE(660, 70),    // pieszy: kroki
+  APRSNOTE_END
+};
+static const AprsBeepNote notesBike[] = {
+  APRS_NOTE(523, 50), APRS_NOTE(587, 50), APRS_NOTE(659, 50), APRS_NOTE(784, 70),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesWx[] = {
+  APRS_NOTE(440, 40), APRS_NOTE(0, 30), APRS_NOTE(440, 40), APRS_NOTE(0, 30), APRS_NOTE(440, 40),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesDigi[] = {
+  APRS_NOTE(330, 70), APRS_NOTE(330, 70), APRS_NOTE(0, 40), APRS_NOTE(330, 70),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesRepeater[] = {
+  APRS_NOTE(261, 80), APRS_NOTE(392, 80), APRS_NOTE(523, 80),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesShip[] = {
+  APRS_NOTE(392, 120), APRS_NOTE(0, 40), APRS_NOTE(392, 120),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesEmergency[] = {
+  APRS_NOTE(880, 60), APRS_NOTE(0, 40), APRS_NOTE(880, 60), APRS_NOTE(0, 40), APRS_NOTE(880, 60),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesGlider[] = {
+  APRS_NOTE(659, 90), APRS_NOTE(784, 90), APRS_NOTE(659, 90),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesTruck[] = {
+  APRS_NOTE(496, 90), APRS_NOTE(330, 90), APRS_NOTE(392, 90),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesLora[] = {
+  APRS_NOTE(700, 40), APRS_NOTE(0, 30), APRS_NOTE(700, 40), APRS_NOTE(0, 30), APRS_NOTE(700, 40), APRS_NOTE(700, 70),
+  APRSNOTE_END
+};
+static const AprsBeepNote notesDefault[] = {
+  APRS_NOTE(2000, 120), APRS_NOTE(2000, 120), APRS_NOTE(2000, 120),
+  APRSNOTE_END
+};
+// Tryb "Buzzer NOC": jedna krotka, cicha nuta dla kazdego alertu APRS.
+// Niska glosnosc (duty ok. 200) - dyskretny sygnal w nocy.
+static const AprsBeepNote notesNocSingle[] = {
+  APRS_NOTE_D(2000, 90, 200),
+  APRSNOTE_END
+};
+
+// Policz nuty w tablicy (do napotkania APRSNOTE_END).
+static uint8_t aprsBeepCountNotes(const AprsBeepNote *notes) {
+  uint8_t n = 0;
+  while (notes[n].freq != 0 || notes[n].ms != 0) n++;
+  return n;
+}
+
+// Melodyjka do wybranego typu stacji (wg symbolu APRS).
+static void aprsBeepStartPattern(const AprsBeepNote *notes) {
+#if (BUZZER_PIN >= 0)
+  if (alarmRinging) {
+    aprsBeepMutedUntilMs = millis() + 1500UL;  // cisza po alarmie
+    return;
+  }
+  if (aprsBeepMutedUntilMs != 0 && (long)(millis() - aprsBeepMutedUntilMs) < 0) {
+    return;  // jeszcze trwa okno ciszy po alarmie
+  }
+  aprsBeepActive = true;
+  aprsBeepStep = 0;
+  aprsBeepToneOn = true;
+  aprsBeepSingleShot = false;   // domyslnie melodyjka zapetla sie (do ~3 s)
+  aprsBeepSeqTotal = aprsBeepCountNotes(notes);
+  aprsBeepSeqPtr = (const void *)notes;
+  aprsBeepStartedAtMs = millis();
+  aprsBeepPhaseUntilMs = millis() + notes[0].ms;
+  aprsBeepTone(notes[0].freq, notes[0].duty > 0 ? notes[0].duty : APRS_BEEP_DUTY);
+#endif
+}
+
+// Wybiera sekwencje wg symbolu stacji (patrz getAPRSSymbolShort).
+void aprsBeepPlayForStation(const APRSStation &station) {
+  // Tryb "Buzzer NOC": kazdy alert APRS gra jeden krotki pip (bez melodii wg
+  // typu stacji). Uzytkownik wybral to w menu APRS jako cichy sygnal nocny.
+  if (aprsBuzzerNoc) {
+    // Globalny cooldown: nawet przy gestym ruchu APRS (wiele stacji) NOC gra
+    // maks. 1 pik co 5 s - inaczej piszczalby prawie bez przerwy.
+    if ((long)(millis() - lastNocBeepMs) < (long)APRS_NOC_BEEP_GAP_MS) return;
+    lastNocBeepMs = millis();
+    aprsBeepStartPattern(notesNocSingle);
+    aprsBeepSingleShot = true;   // NOC: dokladnie jeden krotki pik
+    return;
+  }
+  String t = getAPRSSymbolShort(station);
+  if (t == "HOUSE")            return aprsBeepStartPattern(notesHouse);
+  if (t == "CAR" || t == "VAN") return aprsBeepStartPattern(notesCar);
+  if (t == "TRUCK")            return aprsBeepStartPattern(notesTruck);
+  if (t == "HUMAN" || t == "LAPTOP") return aprsBeepStartPattern(notesHuman);
+  if (t == "BIKE")             return aprsBeepStartPattern(notesBike);
+  if (t == "WX")               return aprsBeepStartPattern(notesWx);
+  if (t == "DIGI")             return aprsBeepStartPattern(notesDigi);
+  if (t == "REPEATER" || t == "NODE") return aprsBeepStartPattern(notesRepeater);
+  if (t == "SHIP")             return aprsBeepStartPattern(notesShip);
+  if (t == "AMBUL" || t == "FIRE" || t == "FIRETRK" || t == "HOSP") return aprsBeepStartPattern(notesEmergency);
+  if (t == "GLIDER")           return aprsBeepStartPattern(notesGlider);
+  if (t == "LORA")             return aprsBeepStartPattern(notesLora);
+  aprsBeepStartPattern(notesDefault);
+}
+
+// Wolane z petli glownej - wystawia kolejne nuty sekwencji (petla przez ~3 s).
 void aprsBeepUpdate() {
 #if (BUZZER_PIN >= 0)
   if (!aprsBeepActive) return;
@@ -10132,20 +12517,60 @@ void aprsBeepUpdate() {
   unsigned long now = millis();
   if ((long)(now - aprsBeepPhaseUntilMs) < 0) return;  // faza jeszcze trwa
 
-  if (aprsBeepToneOn) {
-    buzzerRawTone(0, 0);       // koniec pipniecia -> cisza
+  const AprsBeepNote *notes = (const AprsBeepNote *)aprsBeepSeqPtr;
+
+  // Calkowity czas sygnalu: ~3 s. Po uplywie - zatrzymaj.
+  if ((long)(now - aprsBeepStartedAtMs) >= (long)APRS_BEEP_TOTAL_MS) {
+    aprsBeepActive = false;
+    aprsBeepToneOn = false;
+    aprsBeepSingleShot = false;
+    buzzerRawTone(0, 0);
+    return;
+  }
+
+  if (!notes || aprsBeepSeqTotal == 0) {  // brak danych - domyslne pip-pip
+    if (aprsBeepToneOn) {
+      buzzerRawTone(0, 0);
+      aprsBeepToneOn = false;
+      aprsBeepPhaseUntilMs = now + APRS_BEEP_GAP_MS;
+    } else {
+      aprsBeepStep++;
+      if (aprsBeepStep >= APRS_BEEP_COUNT) aprsBeepStep = 0;
+      aprsBeepToneOn = true;
+      aprsBeepPhaseUntilMs = now + APRS_BEEP_ON_MS;
+      aprsBeepTone(APRS_BEEP_FREQ, APRS_BEEP_DUTY);
+    }
+    return;
+  }
+
+  if (aprsBeepToneOn) {            // ton sie skonczyl -> pauza miedzy nutami
+    buzzerRawTone(0, 0);
     aprsBeepToneOn = false;
     aprsBeepPhaseUntilMs = now + APRS_BEEP_GAP_MS;
-  } else {
-    aprsBeepStep++;
-    if (aprsBeepStep >= APRS_BEEP_COUNT) {
-      aprsBeepActive = false;  // koniec sekwencji
+    return;
+  }
+  // Nastepna nuta; po ostatniej - przewin na poczatek (sygnal gra ~3 s).
+  // Tryb NOC (aprsBeepSingleShot): po jednym piku konczymy - bez zapetlania.
+  aprsBeepStep++;
+  if (aprsBeepStep >= (int)aprsBeepSeqTotal) {
+    if (aprsBeepSingleShot) {
+      aprsBeepActive = false;
+      aprsBeepToneOn = false;
+      aprsBeepSingleShot = false;
+      buzzerRawTone(0, 0);
       return;
     }
-    aprsBeepToneOn = true;
-    aprsBeepPhaseUntilMs = now + APRS_BEEP_ON_MS;
-    buzzerRawTone(APRS_BEEP_FREQ, APRS_BEEP_DUTY);
+    aprsBeepStep = 0;
   }
+  const AprsBeepNote &n = notes[aprsBeepStep];
+  if (n.freq == 0) {               // pauza w sekwencji: cisza o zadanej dlugosci
+    aprsBeepToneOn = false;
+    aprsBeepPhaseUntilMs = now + (n.ms > 0 ? n.ms : APRS_BEEP_GAP_MS);
+    return;
+  }
+  aprsBeepToneOn = true;
+  aprsBeepPhaseUntilMs = now + (n.ms > 0 ? n.ms : APRS_BEEP_ON_MS);
+  aprsBeepTone(n.freq, n.duty > 0 ? n.duty : APRS_BEEP_DUTY);
 #endif
 }
 
@@ -10154,6 +12579,7 @@ void aprsBeepAbort() {
   if (aprsBeepActive) {
     aprsBeepActive = false;
     aprsBeepToneOn = false;
+    aprsBeepSingleShot = false;
     buzzerRawTone(0, 0);
   }
 }
@@ -10178,6 +12604,33 @@ void alarmUpdateBuzzer() {
     alarmPlayNote = 0;
   }
   alarmTone(m.notes[alarmPlayNote].freq);
+}
+
+// fix45: ciegly sygnal na piezo przez caly czas wyswietlania alertu pogodowego.
+// Wspolny piezo (BUZZER_PIN): dzwoniacy alarm ma priorytet, inaczej gra ciagly
+// ton ~2 kHz (duty = glosnosc buzzer z ustawien, jak w alarmTone()).
+// fix59: tryb "Buzzer NOC" nie wylacza alertu pogodowego - warunek taki sam
+// jak dla dzwieku APRS (aprsBeepPlayForStation): enableBuzzerAlert || aprsBuzzerNoc.
+static unsigned long wxAlertBuzzMs = 0;
+void weatherAlertUpdateBuzzer() {
+#if (BUZZER_PIN >= 0)
+  if (alarmRinging) {
+    return;  // alarm dzwoni - nie tykaj wspolnego piezo (melodia alarmu)
+  }
+  bool want = weatherAlertScreenActive && (enableBuzzerAlert || aprsBuzzerNoc);
+  unsigned long nowMs = millis();
+  if (want) {
+    if (nowMs - wxAlertBuzzMs >= 500) {
+      wxAlertBuzzMs = nowMs;
+      uint32_t duty = (alarmVolume > 0) ? (uint32_t)alarmVolume : BUZZER_DUTY;
+      if (duty > ALM_VOL_MAX) duty = ALM_VOL_MAX;
+      buzzerRawTone(2000, duty);  // ~2 kHz = pasmo rezonansu piezo
+    }
+  } else if (wxAlertBuzzMs != 0) {
+    wxAlertBuzzMs = 0;
+    buzzerRawTone(0, 0);
+  }
+#endif
 }
 
 // Uruchamia jedno dzwonienie (ekran + melodia + deadline). Wywolywane przy
@@ -10268,7 +12721,8 @@ void dismissAlarmRingScreen() {
   inMenu = alarmRingPrevInMenu;
   if (!tftInitialized) return;
   // Odtworz to, co bylo pod ekranem dzwonienia (menu albo ekran bazowy).
-  if (brightnessMenuActive)        drawBrightnessMenu();
+  if (batteryCalMenuActive)        drawBatteryCalMenu();
+  else if (brightnessMenuActive)    drawBrightnessMenu();
   else if (callsignColorMenuActive) drawCallsignColorMenu();
   else if (clockColorMenuActive)    drawClockColorMenu();
   else if (alarmMenuActive)         drawAlarmMenu();
@@ -10704,10 +13158,15 @@ void updateScreen6Data() {
   if (!tftInitialized || inMenu) {
     return;
   }
+  if (aprsAlertScreenActive || weatherAlertScreenActive) {
+    return;
+  }
+  if (aprsReplyPopupActive) {
+    return;
+  }
   if (currentScreen != SCREEN_APRS_IS && currentScreen != SCREEN_APRS_RADAR) {
     return;
   }
-
   // 1) Zaktualizuj czas w nagĹ‚Ăłwku (bez peĹ‚nego odĹ›wieĹĽania)
   updateScreen6Clock();
 
@@ -10745,11 +13204,12 @@ void updateScreen6Data() {
       tableSprite->setCursor(198, yPos); tableSprite->print("KM");
       tableSprite->setCursor(224, yPos); tableSprite->print("FREQ");
     } else {
-      tableSprite->setCursor(5, yPos);   tableSprite->print("UTC");
-      tableSprite->setCursor(50, yPos);  tableSprite->print("CALLSIGN");
-      tableSprite->setCursor(125, yPos); tableSprite->print("SYMBOL");
-      tableSprite->setCursor(200, yPos); tableSprite->print("KM");
-      tableSprite->setCursor(245, yPos); tableSprite->print("FREQ");
+      tableSprite->setCursor(5, yPos);    tableSprite->print("UTC");
+      tableSprite->setCursor(50, yPos);   tableSprite->print("CALLSIGN");
+      tableSprite->setCursor(125, yPos);  tableSprite->print("SYMBOL");
+      tableSprite->setCursor(200, yPos);  tableSprite->print("KM");
+      tableSprite->setCursor(245, yPos);  tableSprite->print("FREQ");
+      tableSprite->setCursor(300, yPos);  tableSprite->print("KOMENTARZ");
     }
     tableSprite->drawFastHLine(0, yPos + 10, 480, TFT_DARKGREY);
     yPos += enlarged ? 20 : 18;
@@ -10844,6 +13304,12 @@ void updateScreen6Data() {
           tableSprite->print("-");
         }
 
+        tableSprite->setTextColor(TFT_YELLOW);
+        tableSprite->setCursor(300, yPos);
+        String commentTxt = station.comment;
+        if (commentTxt.length() > 26) commentTxt = commentTxt.substring(0, 26);
+        tableSprite->print(commentTxt.length() ? commentTxt : "-");
+
         yPos += 17;
       }
     }
@@ -10871,11 +13337,12 @@ void updateScreen6Data() {
     tft.setCursor(198, yPos); tft.print("KM");
     tft.setCursor(224, yPos); tft.print("FREQ");
   } else {
-    tft.setCursor(5, yPos);   tft.print("UTC");
-    tft.setCursor(50, yPos);  tft.print("CALLSIGN");
-    tft.setCursor(125, yPos); tft.print("SYMBOL");
-    tft.setCursor(200, yPos); tft.print("KM");
-    tft.setCursor(245, yPos); tft.print("FREQ");
+    tft.setCursor(5, yPos);    tft.print("UTC");
+    tft.setCursor(50, yPos);   tft.print("CALLSIGN");
+    tft.setCursor(125, yPos);  tft.print("SYMBOL");
+    tft.setCursor(200, yPos);  tft.print("KM");
+    tft.setCursor(245, yPos);  tft.print("FREQ");
+    tft.setCursor(300, yPos);  tft.print("KOMENTARZ");
   }
   tft.drawFastHLine(0, yPos + 10, 480, TFT_DARKGREY);
   yPos += enlarged ? 20 : 18;
@@ -10970,6 +13437,12 @@ void updateScreen6Data() {
         tft.print("-");
       }
 
+      tft.setTextColor(TFT_YELLOW);
+      tft.setCursor(300, yPos);
+      String commentTxt = station.comment;
+      if (commentTxt.length() > 26) commentTxt = commentTxt.substring(0, 26);
+      tft.print(commentTxt.length() ? commentTxt : "-");
+
       yPos += 17;
     }
   }
@@ -10985,73 +13458,13 @@ void updateScreen6Data() {
   drawSwitchScreenFooter();
 }
 
-// 2-liniowy monitor pakietow APRS w stylu Yaesu Packet Monitor (APRS-TNC2).
-// Linia 1: naglowek TNC2 (FROM>TO,path). Linia 2: tresc info pakietu.
-void drawAprsTnc2Monitor() {
-  // Naglowek ekranu zalezy od tego, czy dane przyszly z TNC-KISS czy APRS-IS.
-  const char *srcLabel = aprsKissEnabled ? "APRS-TNC2 (TNC-KISS)" : "APRS-TNC2 (APRS-IS)";
-  uiHeader(srcLabel, true);
-
-  int y = 44;
-  tft.setTextSize(1);
-  tft.setTextColor(UI_COL_FAINT);
-  tft.setCursor(6, y);
-  tft.print("PACKET MONITOR - 2 LINE (Yaesu format)");
-  y += 14;
-
-  bool havePacket = (aprsTnc2LastMs != 0) && (millis() - aprsTnc2LastMs < 120000UL);
-  if (!havePacket) {
-    tft.setTextColor(UI_COL_WARN);
-    tft.setTextSize(2);
-    tft.setCursor(40, 130);
-    tft.print("WAITING FOR PACKETS...");
-    return;
-  }
-
-  // Linia 1: naglowek AX.25/TNC2 (FROM>TO,path)
-  tft.fillRect(0, y, 480, 22, TFT_TABLE_ALT_ROW_COLOR);
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_CYAN);
-  tft.setCursor(6, y + 3);
-  String hdr = aprsTnc2LastHeader;
-  if (hdr.length() > 39) hdr = hdr.substring(0, 39);
-  tft.print(hdr);
-  y += 26;
-
-  // Linia 2: tresc info pakietu (zawija sie do 2 linii)
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_WHITE);
-  tft.setCursor(6, y + 3);
-  String info = aprsTnc2LastInfo;
-  const int perLine = 39;
-  if (info.length() > perLine) {
-    tft.print(info.substring(0, perLine));
-    y += 24;
-    tft.setCursor(6, y + 3);
-    tft.print(info.substring(perLine, min((int)info.length(), perLine * 2)));
-  } else {
-    tft.print(info);
-  }
-
-  // Stopka: zrodlo danych i licznik stacji.
-  tft.setTextSize(1);
-  tft.setTextColor(UI_COL_FAINT);
-  tft.setCursor(6, 300);
-  tft.print("Zrodlo: ");
-  tft.print(aprsKissEnabled ? "TNC-KISS (LoRa/Digi)" : "APRS-IS");
-  tft.print("  Stacji: ");
-  tft.print(aprsStationCount);
-}
-
 void drawAprsIs() {
   screen6ViewMode = APRS_VIEW_LIST;
   // ekran czysci drawScreen (wspolny styl ISS)
 
-  // Tryb APRS-TNC2: 2-liniowy monitor pakietow w stylu Yaesu (naglowek + info).
-  if (aprsTnc2MonitorEnabled) {
-    drawAprsTnc2Monitor();
-    return;
-  }
+  // fix63: tryb APRS-TNC2 pokazuje TE SAMA tabele co APRS-IS (styl DX spots)
+  // z kolumna KOMENTARZ - "jak bylo wczesniej" (przed fix60). 2-liniowy monitor
+  // Yaesu usuniety z glownego widoku; naglowek ekranu pokazuje "APRS-TNC2" (drawScreen).
 
   // 1. NAGĂ„Ä…Ă‚ÂĂ„â€šĂ˘â‚¬Ĺ›WEK: Belka z menu, nazwÄ‚â€žĂ˘â‚¬Â¦ serwera i czasem UTC
 
@@ -11076,10 +13489,12 @@ void drawAprsIs() {
     tft.setCursor(198, yPos); tft.print("KM");
     tft.setCursor(224, yPos); tft.print("FREQ");
   } else {
-    tft.setCursor(5, yPos);   tft.print("UTC");
-    tft.setCursor(50, yPos);  tft.print("CALLSIGN");
-    tft.setCursor(125, yPos); tft.print("SYMBOL");
-    tft.setCursor(200, yPos); tft.print("KM");
+    tft.setCursor(5, yPos);    tft.print("UTC");
+    tft.setCursor(50, yPos);   tft.print("CALLSIGN");
+    tft.setCursor(125, yPos);  tft.print("SYMBOL");
+    tft.setCursor(200, yPos);  tft.print("KM");
+    tft.setCursor(245, yPos);  tft.print("FREQ");
+    tft.setCursor(300, yPos);  tft.print("KOMENTARZ");
   }
   tft.drawFastHLine(0, yPos + 10, 480, TFT_DARKGREY);
   yPos += enlarged ? 20 : 18;
@@ -11158,6 +13573,20 @@ void drawAprsIs() {
       } else {
         tft.print("-");
       }
+
+      tft.setTextColor(TFT_CYAN);
+      tft.setCursor(245, yPos);
+      if (station.freqMHz > 0.0f) {
+        tft.print(String(station.freqMHz, 3));
+      } else {
+        tft.print("-");
+      }
+
+      tft.setTextColor(TFT_YELLOW);
+      tft.setCursor(300, yPos);
+      String commentTxt = station.comment;
+      if (commentTxt.length() > 26) commentTxt = commentTxt.substring(0, 26);
+      tft.print(commentTxt.length() ? commentTxt : "-");
 
       yPos += 17;
     }
@@ -11313,6 +13742,9 @@ static bool parsePropagationXml(const String &xml, PropagationData &out) {
 }
 
 bool fetchPropagationData() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   if (WiFi.status() != WL_CONNECTED) {
     propagationData.lastError = "WiFi offline";
     return false;
@@ -11323,7 +13755,7 @@ bool fetchPropagationData() {
   client.setInsecure();
 
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   if (!http.begin(client, PROPAGATION_URL)) {
     propagationData.lastError = "HTTP begin failed";
     return false;
@@ -11346,6 +13778,1002 @@ bool fetchPropagationData() {
   }
 
   return true;
+}
+
+// --------------------------------------------------------------------------
+// Mapa propagacji z propagation.dr2w.de (PNG 1091x501) - pobieranie i dekod.
+// PNG dekodujemy przez pngle bezposrednio do bufora RGB565 w PSRAM (480x216),
+// przeskalowane cover do obszaru mapy na ekranie. Potem rysujemy pushImage.
+// --------------------------------------------------------------------------
+static int      propPngW = 0, propPngH = 0;   // wymiary zrodlowe PNG
+static uint8_t  propPngScale = 1;             // skala (uproszczona, zwykle 1)
+
+static uint16_t imgRgb565(uint8_t r, uint8_t g, uint8_t b);
+
+// Maska ladow 480x216 (web-mercator, lon -23.5..62.5, lat 62.0..37.8),
+// RLE: pary (varint dlugosc, wartosc), 1 = lad, 0 = ocean. Razem 480*216 px.
+// Wbudowana, zeby tlo mapy VHF/UHF dzialalo bez pliku /land_eu.bmp w LittleFS.
+static const uint8_t PROP_LAND_RLE[] PROGMEM = {
+  0x9F,0x01,0x00,0x46,0x01,0x15,0x00,0xE6,0x01,0x01,0x9F,0x01,0x00,0x45,0x01,0x16,
+  0x00,0xE6,0x01,0x01,0x9F,0x01,0x00,0x45,0x01,0x17,0x00,0xE5,0x01,0x01,0x9F,0x01,
+  0x00,0x45,0x01,0x17,0x00,0xE5,0x01,0x01,0x9F,0x01,0x00,0x45,0x01,0x17,0x00,0xE5,
+  0x01,0x01,0x9F,0x01,0x00,0x44,0x01,0x18,0x00,0xE5,0x01,0x01,0x9F,0x01,0x00,0x44,
+  0x01,0x18,0x00,0xE5,0x01,0x01,0x9F,0x01,0x00,0x44,0x01,0x18,0x00,0xE5,0x01,0x01,
+  0x9F,0x01,0x00,0x45,0x01,0x17,0x00,0xE5,0x01,0x01,0x9F,0x01,0x00,0x45,0x01,0x16,
+  0x00,0xE6,0x01,0x01,0x9F,0x01,0x00,0x46,0x01,0x15,0x00,0xE6,0x01,0x01,0x9F,0x01,
+  0x00,0x46,0x01,0x15,0x00,0xE6,0x01,0x01,0x9F,0x01,0x00,0x47,0x01,0x14,0x00,0xE6,
+  0x01,0x01,0x9F,0x01,0x00,0x47,0x01,0x14,0x00,0xE6,0x01,0x01,0xA0,0x01,0x00,0x47,
+  0x01,0x13,0x00,0xE6,0x01,0x01,0xA0,0x01,0x00,0x47,0x01,0x14,0x00,0xE5,0x01,0x01,
+  0xA0,0x01,0x00,0x48,0x01,0x14,0x00,0xE4,0x01,0x01,0xA0,0x01,0x00,0x49,0x01,0x15,
+  0x00,0xE2,0x01,0x01,0xA0,0x01,0x00,0x4A,0x01,0x15,0x00,0x1C,0x01,0x05,0x00,0xC0,
+  0x01,0x01,0xA0,0x01,0x00,0x4A,0x01,0x15,0x00,0x15,0x01,0x0D,0x00,0xBF,0x01,0x01,
+  0xA0,0x01,0x00,0x4B,0x01,0x15,0x00,0x12,0x01,0x11,0x00,0xBD,0x01,0x01,0xA0,0x01,
+  0x00,0x4C,0x01,0x14,0x00,0x0F,0x01,0x15,0x00,0xBC,0x01,0x01,0xA0,0x01,0x00,0x4D,
+  0x01,0x14,0x00,0x0C,0x01,0x18,0x00,0xBB,0x01,0x01,0xA0,0x01,0x00,0x4C,0x01,0x15,
+  0x00,0x08,0x01,0x1B,0x00,0xBC,0x01,0x01,0xA0,0x01,0x00,0x4C,0x01,0x16,0x00,0x03,
+  0x01,0x1E,0x00,0xBD,0x01,0x01,0xA0,0x01,0x00,0x4B,0x01,0x37,0x00,0xBE,0x01,0x01,
+  0xA0,0x01,0x00,0x4B,0x01,0x36,0x00,0xBF,0x01,0x01,0xA0,0x01,0x00,0x4A,0x01,0x26,
+  0x00,0x05,0x01,0x0B,0x00,0xC0,0x01,0x01,0xA0,0x01,0x00,0x4A,0x01,0x21,0x00,0x0D,
+  0x01,0x04,0x00,0xC4,0x01,0x01,0xA0,0x01,0x00,0x1C,0x01,0x01,0x00,0x2C,0x01,0x20,
+  0x00,0xD7,0x01,0x01,0xA1,0x01,0x00,0x1A,0x01,0x02,0x00,0x2C,0x01,0x1E,0x00,0xD9,
+  0x01,0x01,0xA1,0x01,0x00,0x19,0x01,0x04,0x00,0x2A,0x01,0x1D,0x00,0xDB,0x01,0x01,
+  0xA1,0x01,0x00,0x19,0x01,0x04,0x00,0x2A,0x01,0x1D,0x00,0xDB,0x01,0x01,0xA1,0x01,
+  0x00,0x18,0x01,0x06,0x00,0x28,0x01,0x1E,0x00,0xDB,0x01,0x01,0xA1,0x01,0x00,0x17,
+  0x01,0x07,0x00,0x28,0x01,0x1E,0x00,0xDB,0x01,0x01,0xA1,0x01,0x00,0x16,0x01,0x09,
+  0x00,0x26,0x01,0x1F,0x00,0xDB,0x01,0x01,0xA2,0x01,0x00,0x14,0x01,0x0A,0x00,0x24,
+  0x01,0x21,0x00,0xDB,0x01,0x01,0x6F,0x00,0x04,0x01,0x2F,0x00,0x13,0x01,0x0C,0x00,
+  0x21,0x01,0x23,0x00,0xDB,0x01,0x01,0x67,0x00,0x0B,0x01,0x30,0x00,0x13,0x01,0x0C,
+  0x00,0x21,0x01,0x23,0x00,0xDB,0x01,0x01,0x66,0x00,0x0C,0x01,0x31,0x00,0x11,0x01,
+  0x0D,0x00,0x21,0x01,0x24,0x00,0xDA,0x01,0x01,0x66,0x00,0x0B,0x01,0x34,0x00,0x0E,
+  0x01,0x0E,0x00,0x20,0x01,0x27,0x00,0xD8,0x01,0x01,0x65,0x00,0x0C,0x01,0x36,0x00,
+  0x0B,0x01,0x10,0x00,0x1F,0x01,0x28,0x00,0xD7,0x01,0x01,0x65,0x00,0x0B,0x01,0x38,
+  0x00,0x08,0x01,0x12,0x00,0x1F,0x01,0x2A,0x00,0xD5,0x01,0x01,0x64,0x00,0x0C,0x01,
+  0x3A,0x00,0x02,0x01,0x16,0x00,0x1F,0x01,0x2A,0x00,0xD5,0x01,0x01,0x63,0x00,0x0C,
+  0x01,0x53,0x00,0x1F,0x01,0x29,0x00,0xD6,0x01,0x01,0x63,0x00,0x0C,0x01,0x54,0x00,
+  0x1E,0x01,0x29,0x00,0xD6,0x01,0x01,0x62,0x00,0x0C,0x01,0x55,0x00,0x1D,0x01,0x2A,
+  0x00,0xD6,0x01,0x01,0x62,0x00,0x0C,0x01,0x03,0x00,0x04,0x01,0x49,0x00,0x01,0x01,
+  0x04,0x00,0x1D,0x01,0x20,0x00,0x01,0x01,0x09,0x00,0xD6,0x01,0x01,0x62,0x00,0x0B,
+  0x01,0x01,0x00,0x0B,0x01,0x43,0x00,0x03,0x01,0x04,0x00,0x1D,0x01,0x1E,0x00,0x04,
+  0x01,0x08,0x00,0xD6,0x01,0x01,0x61,0x00,0x18,0x01,0x41,0x00,0x05,0x01,0x05,0x00,
+  0x1C,0x01,0x1C,0x00,0x06,0x01,0x08,0x00,0xD6,0x01,0x01,0x61,0x00,0x17,0x01,0x41,
+  0x00,0x06,0x01,0x05,0x00,0x1C,0x01,0x1B,0x00,0x08,0x01,0x07,0x00,0xD6,0x01,0x01,
+  0x61,0x00,0x17,0x01,0x40,0x00,0x07,0x01,0x05,0x00,0x1C,0x01,0x1B,0x00,0x09,0x01,
+  0x05,0x00,0xD7,0x01,0x01,0x61,0x00,0x17,0x01,0x40,0x00,0x07,0x01,0x06,0x00,0x1A,
+  0x01,0x1B,0x00,0x0A,0x01,0x05,0x00,0xD7,0x01,0x01,0x61,0x00,0x17,0x01,0x3A,0x00,
+  0x0C,0x01,0x07,0x00,0x1A,0x01,0x1B,0x00,0x0B,0x01,0x04,0x00,0xD7,0x01,0x01,0x61,
+  0x00,0x16,0x01,0x3B,0x00,0x0C,0x01,0x08,0x00,0x19,0x01,0x1A,0x00,0x0C,0x01,0x02,
+  0x00,0xD9,0x01,0x01,0x60,0x00,0x17,0x01,0x3B,0x00,0x0B,0x01,0x09,0x00,0x19,0x01,
+  0x1A,0x00,0xE7,0x01,0x01,0x60,0x00,0x17,0x01,0x3A,0x00,0x0C,0x01,0x09,0x00,0x18,
+  0x01,0x1A,0x00,0xE8,0x01,0x01,0x60,0x00,0x16,0x01,0x3B,0x00,0x0C,0x01,0x0A,0x00,
+  0x17,0x01,0x1A,0x00,0xE8,0x01,0x01,0x61,0x00,0x15,0x01,0x3B,0x00,0x0D,0x01,0x09,
+  0x00,0x17,0x01,0x1A,0x00,0xE8,0x01,0x01,0x61,0x00,0x14,0x01,0x3B,0x00,0x0F,0x01,
+  0x09,0x00,0x15,0x01,0x1B,0x00,0xE8,0x01,0x01,0x62,0x00,0x13,0x01,0x3B,0x00,0x11,
+  0x01,0x07,0x00,0x15,0x01,0x1B,0x00,0xE8,0x01,0x01,0x62,0x00,0x12,0x01,0x3C,0x00,
+  0x10,0x01,0x09,0x00,0x14,0x01,0x1B,0x00,0xE8,0x01,0x01,0x63,0x00,0x11,0x01,0x3C,
+  0x00,0x10,0x01,0x09,0x00,0x14,0x01,0x1B,0x00,0xE8,0x01,0x01,0x63,0x00,0x10,0x01,
+  0x3D,0x00,0x0F,0x01,0x0A,0x00,0x13,0x01,0x1C,0x00,0xE8,0x01,0x01,0x63,0x00,0x10,
+  0x01,0x3D,0x00,0x0D,0x01,0x01,0x00,0x01,0x01,0x08,0x00,0x0E,0x01,0x04,0x00,0x03,
+  0x01,0x1C,0x00,0xE8,0x01,0x01,0x63,0x00,0x11,0x01,0x3C,0x00,0x0D,0x01,0x07,0x00,
+  0x05,0x01,0x01,0x00,0x0B,0x01,0x23,0x00,0xE8,0x01,0x01,0x63,0x00,0x15,0x01,0x38,
+  0x00,0x0C,0x01,0x06,0x00,0x07,0x01,0x01,0x00,0x0A,0x01,0x24,0x00,0xE8,0x01,0x01,
+  0x63,0x00,0x15,0x01,0x38,0x00,0x0C,0x01,0x04,0x00,0x14,0x01,0x24,0x00,0xE8,0x01,
+  0x01,0x63,0x00,0x03,0x01,0x01,0x00,0x12,0x01,0x37,0x00,0x0B,0x01,0x05,0x00,0x13,
+  0x01,0x25,0x00,0xE8,0x01,0x01,0x63,0x00,0x03,0x01,0x01,0x00,0x12,0x01,0x37,0x00,
+  0x0B,0x01,0x05,0x00,0x0A,0x01,0x01,0x00,0x08,0x01,0x26,0x00,0xE7,0x01,0x01,0x63,
+  0x00,0x02,0x01,0x03,0x00,0x12,0x01,0x36,0x00,0x0A,0x01,0x06,0x00,0x0A,0x01,0x01,
+  0x00,0x07,0x01,0x27,0x00,0xE7,0x01,0x01,0x63,0x00,0x02,0x01,0x03,0x00,0x12,0x01,
+  0x36,0x00,0x0A,0x01,0x06,0x00,0x09,0x01,0x02,0x00,0x07,0x01,0x27,0x00,0xE7,0x01,
+  0x01,0x63,0x00,0x01,0x01,0x03,0x00,0x14,0x01,0x36,0x00,0x09,0x01,0x07,0x00,0x08,
+  0x01,0x30,0x00,0xE7,0x01,0x01,0x58,0x00,0x06,0x01,0x09,0x00,0x14,0x01,0x36,0x00,
+  0x0A,0x01,0x07,0x00,0x06,0x01,0x30,0x00,0xE8,0x01,0x01,0x57,0x00,0x08,0x01,0x07,
+  0x00,0x15,0x01,0x37,0x00,0x09,0x01,0x08,0x00,0x05,0x01,0x2E,0x00,0xEA,0x01,0x01,
+  0x56,0x00,0x0A,0x01,0x07,0x00,0x15,0x01,0x36,0x00,0x09,0x01,0x09,0x00,0x04,0x01,
+  0x2C,0x00,0xEC,0x01,0x01,0x56,0x00,0x0B,0x01,0x06,0x00,0x15,0x01,0x36,0x00,0x09,
+  0x01,0x0A,0x00,0x02,0x01,0x1D,0x00,0x03,0x01,0x0B,0x00,0xEE,0x01,0x01,0x55,0x00,
+  0x0D,0x01,0x06,0x00,0x15,0x01,0x35,0x00,0x09,0x01,0x0B,0x00,0x01,0x01,0x1B,0x00,
+  0x08,0x01,0x08,0x00,0xEE,0x01,0x01,0x54,0x00,0x0F,0x01,0x09,0x00,0x11,0x01,0x36,
+  0x00,0x08,0x01,0x25,0x00,0x0C,0x01,0x05,0x00,0xEF,0x01,0x01,0x53,0x00,0x11,0x01,
+  0x0B,0x00,0x10,0x01,0x34,0x00,0x0A,0x01,0x21,0x00,0x0E,0x01,0x05,0x00,0xEF,0x01,
+  0x01,0x52,0x00,0x11,0x01,0x0C,0x00,0x12,0x01,0x32,0x00,0x0C,0x01,0x09,0x00,0x02,
+  0x01,0x12,0x00,0x84,0x02,0x01,0x51,0x00,0x12,0x01,0x0D,0x00,0x11,0x01,0x32,0x00,
+  0x0E,0x01,0x05,0x00,0x06,0x01,0x0E,0x00,0x86,0x02,0x01,0x50,0x00,0x12,0x01,0x0F,
+  0x00,0x11,0x01,0x31,0x00,0x0E,0x01,0x03,0x00,0x0A,0x01,0x0A,0x00,0x88,0x02,0x01,
+  0x4F,0x00,0x13,0x01,0x0F,0x00,0x11,0x01,0x32,0x00,0x0D,0x01,0x01,0x00,0x0E,0x01,
+  0x06,0x00,0x8A,0x02,0x01,0x4E,0x00,0x13,0x01,0x11,0x00,0x10,0x01,0x32,0x00,0x1D,
+  0x01,0x03,0x00,0x8C,0x02,0x01,0x4D,0x00,0x14,0x01,0x11,0x00,0x11,0x01,0x30,0x00,
+  0x1E,0x01,0x01,0x00,0x8E,0x02,0x01,0x4D,0x00,0x14,0x01,0x11,0x00,0x11,0x01,0x2F,
+  0x00,0xAE,0x02,0x01,0x4E,0x00,0x13,0x01,0x11,0x00,0x12,0x01,0x26,0x00,0x06,0x01,
+  0x02,0x00,0xAE,0x02,0x01,0x4E,0x00,0x13,0x01,0x10,0x00,0x13,0x01,0x26,0x00,0xB6,
+  0x02,0x01,0x4E,0x00,0x14,0x01,0x07,0x00,0x04,0x01,0x04,0x00,0x13,0x01,0x20,0x00,
+  0xBC,0x02,0x01,0x4E,0x00,0x14,0x01,0x07,0x00,0x1C,0x01,0x1D,0x00,0xBE,0x02,0x01,
+  0x4F,0x00,0x13,0x01,0x07,0x00,0x1C,0x01,0x1B,0x00,0xC0,0x02,0x01,0x4F,0x00,0x13,
+  0x01,0x07,0x00,0x1C,0x01,0x19,0x00,0xC2,0x02,0x01,0x4F,0x00,0x12,0x01,0x07,0x00,
+  0x1E,0x01,0x17,0x00,0xC3,0x02,0x01,0x50,0x00,0x11,0x01,0x07,0x00,0x1F,0x01,0x16,
+  0x00,0xC3,0x02,0x01,0x50,0x00,0x10,0x01,0x08,0x00,0x23,0x01,0x11,0x00,0xC4,0x02,
+  0x01,0x4F,0x00,0x11,0x01,0x09,0x00,0x24,0x01,0x0F,0x00,0xC4,0x02,0x01,0x4F,0x00,
+  0x10,0x01,0x0A,0x00,0x24,0x01,0x0E,0x00,0xC5,0x02,0x01,0x4E,0x00,0x11,0x01,0x0B,
+  0x00,0x23,0x01,0x0E,0x00,0xC5,0x02,0x01,0x4E,0x00,0x10,0x01,0x0C,0x00,0x22,0x01,
+  0x0F,0x00,0xC5,0x02,0x01,0x4D,0x00,0x11,0x01,0x0C,0x00,0x22,0x01,0x0E,0x00,0xC6,
+  0x02,0x01,0x4D,0x00,0x10,0x01,0x0B,0x00,0x24,0x01,0x0E,0x00,0xC6,0x02,0x01,0x4C,
+  0x00,0x0F,0x01,0x0B,0x00,0x26,0x01,0x0E,0x00,0xC6,0x02,0x01,0x4C,0x00,0x0D,0x01,
+  0x0C,0x00,0x26,0x01,0x0E,0x00,0xC7,0x02,0x01,0x4B,0x00,0x0D,0x01,0x0E,0x00,0x24,
+  0x01,0x0F,0x00,0xC7,0x02,0x01,0x4E,0x00,0x08,0x01,0x10,0x00,0x24,0x01,0x0E,0x00,
+  0xC8,0x02,0x01,0x52,0x00,0x02,0x01,0x13,0x00,0x24,0x01,0x0D,0x00,0xC8,0x02,0x01,
+  0x6A,0x00,0x21,0x01,0x0C,0x00,0xC9,0x02,0x01,0x6E,0x00,0x1E,0x01,0x0A,0x00,0xCA,
+  0x02,0x01,0x6D,0x00,0x1F,0x01,0x07,0x00,0xCD,0x02,0x01,0x6B,0x00,0x20,0x01,0x05,
+  0x00,0xD0,0x02,0x01,0x6A,0x00,0x20,0x01,0x04,0x00,0xD2,0x02,0x01,0x69,0x00,0x20,
+  0x01,0x03,0x00,0xD4,0x02,0x01,0x68,0x00,0x20,0x01,0x04,0x00,0xD4,0x02,0x01,0x67,
+  0x00,0x20,0x01,0x04,0x00,0xD5,0x02,0x01,0x66,0x00,0x0C,0x01,0x01,0x00,0x09,0x01,
+  0x0F,0x00,0xD5,0x02,0x01,0x65,0x00,0x0C,0x01,0x04,0x00,0x03,0x01,0x13,0x00,0xD5,
+  0x02,0x01,0x64,0x00,0x0C,0x01,0x1B,0x00,0xD5,0x02,0x01,0x63,0x00,0x06,0x01,0x03,
+  0x00,0x03,0x01,0x1B,0x00,0xD6,0x02,0x01,0x62,0x00,0x06,0x01,0x22,0x00,0xD6,0x02,
+  0x01,0x63,0x00,0x04,0x01,0x21,0x00,0xD8,0x02,0x01,0x65,0x00,0x01,0x01,0x20,0x00,
+  0xDA,0x02,0x01,0x78,0x00,0x01,0x01,0x0B,0x00,0xDC,0x02,0x01,0x78,0x00,0x02,0x01,
+  0x08,0x00,0xDE,0x02,0x01,0x78,0x00,0x04,0x01,0x04,0x00,0xE0,0x02,0x01,0x79,0x00,
+  0x04,0x01,0x01,0x00,0xE2,0x02,0x01,0x79,0x00,0xE7,0x02,0x01,0x79,0x00,0xE7,0x02,
+  0x01,0x79,0x00,0xE7,0x02,0x01,0x79,0x00,0xE7,0x02,0x01,0x6F,0x00,0x04,0x01,0x07,
+  0x00,0xE6,0x02,0x01,0x6B,0x00,0x0D,0x01,0x02,0x00,0xE6,0x02,0x01,0x69,0x00,0xF7,
+  0x02,0x01,0x69,0x00,0xF7,0x02,0x01,0x69,0x00,0xF7,0x02,0x01,0x69,0x00,0xF7,0x02,
+  0x01,0x6A,0x00,0xF6,0x02,0x01,0x6A,0x00,0xF6,0x02,0x01,0x6A,0x00,0xF6,0x02,0x01,
+  0x6C,0x00,0xF4,0x02,0x01,0x6F,0x00,0xF1,0x02,0x01,0x71,0x00,0xEF,0x02,0x01,0x73,
+  0x00,0xED,0x02,0x01,0x74,0x00,0xEC,0x02,0x01,0x75,0x00,0xEB,0x02,0x01,0x76,0x00,
+  0xE5,0x01,0x01,0x01,0x00,0x84,0x01,0x01,0x77,0x00,0xE0,0x01,0x01,0x03,0x00,0x86,
+  0x01,0x01,0x77,0x00,0xDD,0x01,0x01,0x04,0x00,0x88,0x01,0x01,0x78,0x00,0xDA,0x01,
+  0x01,0x04,0x00,0x8A,0x01,0x01,0x79,0x00,0xB8,0x01,0x01,0x02,0x00,0x1B,0x01,0x07,
+  0x00,0x8B,0x01,0x01,0x79,0x00,0xB6,0x01,0x01,0x05,0x00,0x17,0x01,0x0B,0x00,0x8A,
+  0x01,0x01,0x7A,0x00,0xB4,0x01,0x01,0x06,0x00,0x15,0x01,0x0E,0x00,0x89,0x01,0x01,
+  0x7B,0x00,0xB3,0x01,0x01,0x09,0x00,0x10,0x01,0x11,0x00,0x88,0x01,0x01,0x7B,0x00,
+  0xB2,0x01,0x01,0x0E,0x00,0x0C,0x01,0x10,0x00,0x89,0x01,0x01,0x7C,0x00,0xB1,0x01,
+  0x01,0x10,0x00,0x0A,0x01,0x10,0x00,0x89,0x01,0x01,0x7C,0x00,0xB0,0x01,0x01,0x12,
+  0x00,0x09,0x01,0x0F,0x00,0x8A,0x01,0x01,0x7C,0x00,0xB0,0x01,0x01,0x10,0x00,0x0B,
+  0x01,0x0E,0x00,0x8B,0x01,0x01,0x7C,0x00,0x50,0x01,0x03,0x00,0x5C,0x01,0x0F,0x00,
+  0x0D,0x01,0x0D,0x00,0x8C,0x01,0x01,0x7C,0x00,0x4E,0x01,0x05,0x00,0x5B,0x01,0x0F,
+  0x00,0x10,0x01,0x03,0x00,0x04,0x01,0x04,0x00,0x8C,0x01,0x01,0x7C,0x00,0x4C,0x01,
+  0x07,0x00,0x5B,0x01,0x0E,0x00,0x17,0x01,0x02,0x00,0x8F,0x01,0x01,0x7C,0x00,0x4C,
+  0x01,0x07,0x00,0x5A,0x01,0x11,0x00,0xA6,0x01,0x01,0x7C,0x00,0x4D,0x01,0x06,0x00,
+  0x04,0x01,0x02,0x00,0x54,0x01,0x13,0x00,0x12,0x01,0x02,0x00,0x90,0x01,0x01,0x7B,
+  0x00,0x4E,0x01,0x07,0x00,0x02,0x01,0x04,0x00,0x53,0x01,0x15,0x00,0x0D,0x01,0x06,
+  0x00,0x8F,0x01,0x01,0x7B,0x00,0x4E,0x01,0x08,0x00,0x01,0x01,0x04,0x00,0x51,0x01,
+  0x17,0x00,0x09,0x01,0x0B,0x00,0x8E,0x01,0x01,0x7B,0x00,0x4D,0x01,0x0E,0x00,0x4F,
+  0x01,0x18,0x00,0x08,0x01,0x0E,0x00,0x8D,0x01,0x01,0x7B,0x00,0x4D,0x01,0x0F,0x00,
+  0x4E,0x01,0x18,0x00,0x07,0x01,0x10,0x00,0x8C,0x01,0x01,0x7B,0x00,0x4E,0x01,0x0E,
+  0x00,0x4D,0x01,0x1A,0x00,0x05,0x01,0x13,0x00,0x8A,0x01,0x01,0x7B,0x00,0x4E,0x01,
+  0x0F,0x00,0x4C,0x01,0x1C,0x00,0x01,0x01,0x19,0x00,0x86,0x01,0x01,0x7B,0x00,0x39,
+  0x01,0x02,0x00,0x14,0x01,0x0D,0x00,0x4D,0x01,0x38,0x00,0x84,0x01,0x01,0x7B,0x00,
+  0x37,0x01,0x06,0x00,0x12,0x01,0x0E,0x00,0x4C,0x01,0x39,0x00,0x83,0x01,0x01,0x7A,
+  0x00,0x37,0x01,0x0A,0x00,0x10,0x01,0x0E,0x00,0x4A,0x01,0x3B,0x00,0x82,0x01,0x01,
+  0x7A,0x00,0x35,0x01,0x0D,0x00,0x11,0x01,0x0D,0x00,0x49,0x01,0x3C,0x00,0x81,0x01,
+  0x01,0x56,0x00,0x04,0x01,0x1F,0x00,0x35,0x01,0x0E,0x00,0x12,0x01,0x0D,0x00,0x48,
+  0x01,0x3D,0x00,0x80,0x01,0x01,0x54,0x00,0x13,0x01,0x12,0x00,0x33,0x01,0x10,0x00,
+  0x13,0x01,0x0D,0x00,0x46,0x01,0x3F,0x00,0x7F,0x01,0x52,0x00,0x59,0x01,0x11,0x00,
+  0x14,0x01,0x0D,0x00,0x44,0x01,0x41,0x00,0x7E,0x01,0x51,0x00,0x4A,0x01,0x04,0x00,
+  0x0A,0x01,0x14,0x00,0x13,0x01,0x0F,0x00,0x41,0x01,0x43,0x00,0x7D,0x01,0x4F,0x00,
+  0x4A,0x01,0x0C,0x00,0x03,0x01,0x15,0x00,0x14,0x01,0x10,0x00,0x3F,0x01,0x44,0x00,
+  0x7C,0x01,0x4E,0x00,0x48,0x01,0x21,0x00,0x01,0x01,0x05,0x00,0x14,0x01,0x11,0x00,
+  0x3D,0x01,0x47,0x00,0x7A,0x01,0x4F,0x00,0x46,0x01,0x20,0x00,0x03,0x01,0x05,0x00,
+  0x15,0x01,0x12,0x00,0x3B,0x01,0x49,0x00,0x78,0x01,0x50,0x00,0x44,0x01,0x20,0x00,
+  0x04,0x01,0x06,0x00,0x14,0x01,0x14,0x00,0x39,0x01,0x4A,0x00,0x77,0x01,0x51,0x00,
+  0x43,0x01,0x1F,0x00,0x05,0x01,0x07,0x00,0x14,0x01,0x15,0x00,0x36,0x01,0x4C,0x00,
+  0x76,0x01,0x51,0x00,0x43,0x01,0x1F,0x00,0x06,0x01,0x07,0x00,0x14,0x01,0x16,0x00,
+  0x34,0x01,0x4C,0x00,0x76,0x01,0x51,0x00,0x43,0x01,0x1E,0x00,0x07,0x01,0x08,0x00,
+  0x14,0x01,0x16,0x00,0x34,0x01,0x4B,0x00,0x76,0x01,0x51,0x00,0x43,0x01,0x1E,0x00,
+  0x07,0x01,0x09,0x00,0x14,0x01,0x16,0x00,0x33,0x01,0x4C,0x00,0x75,0x01,0x50,0x00,
+  0x45,0x01,0x1D,0x00,0x07,0x01,0x0A,0x00,0x14,0x01,0x16,0x00,0x33,0x01,0x4B,0x00,
+  0x75,0x01,0x50,0x00,0x45,0x01,0x1E,0x00,0x06,0x01,0x0B,0x00,0x19,0x01,0x11,0x00,
+  0x32,0x01,0x1D,0x00,0x0B,0x01,0x23,0x00,0x75,0x01,0x50,0x00,0x45,0x01,0x1E,0x00,
+  0x05,0x01,0x0D,0x00,0x19,0x01,0x11,0x00,0x31,0x01,0x19,0x00,0x11,0x01,0x21,0x00,
+  0x75,0x01,0x50,0x00,0x44,0x01,0x20,0x00,0x04,0x01,0x0E,0x00,0x18,0x01,0x12,0x00,
+  0x31,0x01,0x16,0x00,0x15,0x01,0x1F,0x00,0x75,0x01,0x50,0x00,0x43,0x01,0x21,0x00,
+  0x04,0x01,0x0F,0x00,0x16,0x01,0x13,0x00,0x31,0x01,0x15,0x00,0x18,0x01,0x1D,0x00,
+  0x75,0x01,0x51,0x00,0x41,0x01,0x23,0x00,0x02,0x01,0x12,0x00,0x15,0x01,0x11,0x00,
+  0x34,0x01,0x11,0x00,0x1C,0x01,0x19,0x00,0x77,0x01,0x51,0x00,0x3F,0x01,0x26,0x00,
+  0x01,0x01,0x14,0x00,0x15,0x01,0x0F,0x00,0x36,0x01,0x0E,0x00,0x20,0x01,0x14,0x00,
+  0x79,0x01,0x52,0x00,0x3D,0x01,0x27,0x00,0x01,0x01,0x17,0x00,0x13,0x01,0x0E,0x00,
+  0x35,0x01,0x02,0x00,0x06,0x01,0x06,0x00,0x23,0x01,0x10,0x00,0x7B,0x01,0x52,0x00,
+  0x39,0x01,0x29,0x00,0x04,0x01,0x18,0x00,0x13,0x01,0x0B,0x00,0x36,0x01,0x02,0x00,
+  0x32,0x01,0x04,0x00,0x84,0x01,0x01,0x52,0x00,0x36,0x01,0x28,0x00,0x08,0x01,0x18,
+  0x00,0x15,0x01,0x09,0x00,0x2F,0x01,0x08,0x00,0xBB,0x01,0x01,0x52,0x00,0x36,0x01,
+  0x28,0x00,0x09,0x01,0x18,0x00,0x15,0x01,0x08,0x00,0x1F,0x01,0x06,0x00,0x09,0x01,
+  0x09,0x00,0xBB,0x01,0x01,0x52,0x00,0x36,0x01,0x28,0x00,0x09,0x01,0x1B,0x00,0x14,
+  0x01,0x06,0x00,0x1B,0x01,0x0B,0x00,0x07,0x01,0x09,0x00,0xBC,0x01,0x01,0x52,0x00,
+  0x35,0x01,0x2A,0x00,0x09,0x01,0x1B,0x00,0x14,0x01,0x05,0x00,0x1B,0x01,0x0B,0x00,
+  0x06,0x01,0x06,0x00,0xC0,0x01,0x01,0x51,0x00,0x35,0x01,0x2B,0x00,0x09,0x01,0x1C,
+  0x00,0x0B,0x01,0x02,0x00,0x07,0x01,0x05,0x00,0x13,0x01,0x01,0x00,0x07,0x01,0x0B,
+  0x00,0x04,0x01,0x02,0x00,0xC5,0x01,0x01,0x51,0x00,0x34,0x01,0x2C,0x00,0x09,0x01,
+  0x1C,0x00,0x0B,0x01,0x04,0x00,0x06,0x01,0x04,0x00,0x13,0x01,0x01,0x00,0x08,0x01,
+  0x0A,0x00,0x03,0x01,0x02,0x00,0xC6,0x01,0x01,0x51,0x00,0x33,0x01,0x2D,0x00,0x09,
+  0x01,0x1E,0x00,0x08,0x01,0x07,0x00,0x04,0x01,0x05,0x00,0x12,0x01,0x02,0x00,0x08,
+  0x01,0x0A,0x00,0x01,0x01,0x02,0x00,0xC7,0x01,0x01,0x51,0x00,0x33,0x01,0x2D,0x00,
+  0x09,0x01,0x1F,0x00,0x07,0x01,0x08,0x00,0x02,0x01,0x08,0x00,0x11,0x01,0x02,0x00,
+  0x05,0x01,0x0E,0x00,0xC8,0x01,0x01,0x50,0x00,0x33,0x01,0x2E,0x00,0x09,0x01,0x1F,
+  0x00,0x06,0x01,0x0A,0x00,0x01,0x01,0x08,0x00,0x11,0x01,0x15,0x00,0xC8,0x01,0x01,
+  0x4F,0x00,0x34,0x01,0x2F,0x00,0x08,0x01,0x20,0x00,0x07,0x01,0x11,0x00,0x11,0x01,
+  0x14,0x00,0xC9,0x01,0x01,0x4F,0x00,0x34,0x01,0x2F,0x00,0x08,0x01,0x20,0x00,0x09,
+  0x01,0x10,0x00,0x11,0x01,0x12,0x00,0xCA,0x01,0x01,0x4E,0x00,0x34,0x01,0x30,0x00,
+  0x08,0x01,0x21,0x00,0x09,0x01,0x10,0x00,0x11,0x01,0x10,0x00,0xCB,0x01,0x01,0x4E,
+  0x00,0x34,0x01,0x30,0x00,0x08,0x01,0x21,0x00,0x09,0x01,0x10,0x00,0x11,0x01,0x11,
+  0x00,0xCA,0x01,0x01,0x4E,0x00,0x35,0x01,0x2F,0x00,0x04,0x01,0x02,0x00,0x02,0x01,
+  0x22,0x00,0x07,0x01,0x12,0x00,0x11,0x01,0x11,0x00,0xC9,0x01,0x01,0x4D,0x00,0x36,
+  0x01,0x30,0x00,0x03,0x01,0x27,0x00,0x06,0x01,0x12,0x00,0x10,0x01,0x13,0x00,0xC8,
+  0x01,0x01,0x4D,0x00,0x37,0x01,0x30,0x00,0x01,0x01,0x27,0x00,0x07,0x01,0x13,0x00,
+  0x0F,0x01,0x13,0x00,0xC8,0x01,0x01,0x4D,0x00,0x37,0x01,0x57,0x00,0x05,0x01,0x16,
+  0x00,0x10,0x01,0x11,0x00,0xC9,0x01,0x01,0x4E,0x00,0x35,0x01,0x58,0x00,0x05,0x01,
+  0x17,0x00,0x10,0x01,0x10,0x00,0xC9,0x01,0x01,0x4E,0x00,0x34,0x01,0x59,0x00,0x04,
+  0x01,0x19,0x00,0x10,0x01,0x0F,0x00,0xC9,0x01,0x01,0x4F,0x00,0x32,0x01,0x56,0x00,
+  0x08,0x01,0x1A,0x00,0x10,0x01,0x0D,0x00,0xCA,0x01,0x01,0x51,0x00,0x30,0x01,0x48,
+  0x00,0x03,0x01,0x06,0x00,0x0C,0x01,0x1B,0x00,0x11,0x01,0x0C,0x00,0xCA,0x01,0x01,
+  0x51,0x00,0x30,0x01,0x48,0x00,0x10,0x01,0x01,0x00,0x04,0x01,0x1B,0x00,0x11,0x01,
+  0x0D,0x00,0xC9,0x01,0x01,0x52,0x00,0x2E,0x01,0x49,0x00,0x10,0x01,0x01,0x00,0x02,
+  0x01,0x1E,0x00,0x10,0x01,0x0E,0x00,0xC8,0x01,0x01,
+};
+
+// Kolory podkladu mapy VHF/UHF (RGB565).
+#define PROP_LAND_SEA   0x0863   // granat - morze
+#define PROP_LAND_FILL  0x1A45   // ciemna zielen - lad
+#define PROP_LAND_COAST 0x2E66   // jasniejsza zielen - linia brzegowa
+
+// Rysuje wbudowana maske ladow (PROP_LAND_RLE) do propMapBuf. Uzywana, gdy w
+// LittleFS nie ma /land_eu.bmp - bez tego tla mapa wygladala na pusta
+// (przezroczyste piksele overlayu zostawialy czern).
+static void drawBuiltinLand() {
+  const int total = PROP_MAP_W * PROP_MAP_H;
+  int idx = 0;
+  size_t i = 0;
+  while (idx < total && i < sizeof(PROP_LAND_RLE)) {
+    uint32_t run = 0;
+    uint8_t shift = 0;
+    uint8_t b;
+    do {
+      b = pgm_read_byte(&PROP_LAND_RLE[i++]);
+      run |= (uint32_t)(b & 0x7F) << shift;
+      shift += 7;
+    } while ((b & 0x80) && i < sizeof(PROP_LAND_RLE));
+    if (i >= sizeof(PROP_LAND_RLE)) break;
+    bool land = pgm_read_byte(&PROP_LAND_RLE[i++]) != 0;
+    if (!land) { idx += (int)run; continue; }
+    for (uint32_t k = 0; k < run && idx < total; k++, idx++) {
+      int x = idx % PROP_MAP_W, y = idx / PROP_MAP_W;
+      bool coast = x == 0 || y == 0 || x == PROP_MAP_W - 1 || y == PROP_MAP_H - 1;
+      // Krawedz lady/ocean rozjasniamy - kontur kontynentu czytelniejszy
+      // niz jednolita plama pod kolorami propagacji.
+      propMapBuf[idx] = coast ? PROP_LAND_COAST : PROP_LAND_FILL;
+    }
+  }
+  // Powtorka po krawedziach: piksel oceanu stykajacy sie z ladem tez dostaje
+  // kolor coastline (daje 1 px obwodki po stronie wody).
+  for (int y = 1; y < PROP_MAP_H - 1; y++) {
+    for (int x = 1; x < PROP_MAP_W - 1; x++) {
+      int idx2 = y * PROP_MAP_W + x;
+      if (propMapBuf[idx2] != 0) continue;
+      uint16_t n = propMapBuf[idx2 - 1];
+      if (n == 0) n = propMapBuf[idx2 + 1];
+      if (n == 0) n = propMapBuf[idx2 - PROP_MAP_W];
+      if (n == 0) n = propMapBuf[idx2 + PROP_MAP_W];
+      if (n != 0) propMapBuf[idx2] = PROP_LAND_COAST;
+    }
+  }
+  for (int k = 0; k < total; k++) {
+    if (propMapBuf[k] == 0) propMapBuf[k] = PROP_LAND_SEA;
+  }
+}
+
+// Wczytuje podklad ladow (BMP 16-bit RGB565, BI_BITFIELDS, 480x216) z LittleFS
+// i zapisuje do propMapBuf. Plik pokrywa DOKLADNIE ten sam obszar co warstwa
+// propagacji: lon -23.5..62.5, lat 62.0..37.8 (web-mercator), wiec wiersze
+// kopiujemy 1:1 - bez wycinania i bez skalowania. Gdy pliku brak, rysujemy
+// wbudowana maske konturow (drawBuiltinLand), zeby tlo nigdy nie bylo puste.
+static bool loadLandToBuffer() {
+  if (!propMapBuf) {
+    propMapBuf = (uint16_t*)heap_caps_malloc(sizeof(uint16_t) * PROP_MAP_W * PROP_MAP_H, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!propMapBuf) return false;
+  }
+  memset(propMapBuf, 0, sizeof(uint16_t) * PROP_MAP_W * PROP_MAP_H);
+  if (!littleFsReady || !LittleFS.exists(TROPO_LAND_FILE)) {
+    drawBuiltinLand();
+    return true;
+  }
+  fs::File f = LittleFS.open(TROPO_LAND_FILE, "r");
+  if (!f) {
+    drawBuiltinLand();
+    return true;
+  }
+  uint32_t offs;
+  uint16_t w, h;
+  if (readBmp16(f) != 0x4D42) { f.close(); drawBuiltinLand(); return true; }
+  readBmp32(f);  // file size
+  readBmp32(f);  // reserved
+  offs = readBmp32(f);
+  readBmp32(f);  // DIB size
+  w = readBmp32(f);
+  h = readBmp32(f);
+  readBmp16(f);  // planes
+  uint16_t bpp = readBmp16(f);
+  uint32_t compression = readBmp32(f);
+  if (w != PROP_MAP_W || h != PROP_MAP_H || bpp != 16) { f.close(); drawBuiltinLand(); return true; }
+  if (compression == 3) {
+    readBmp32(f); readBmp32(f); readBmp32(f);  // maski BI_BITFIELDS
+  }
+  f.seek(offs);
+  uint16_t rowSize = ((16 * w + 31) / 32) * 4;
+  uint8_t *line = (uint8_t*)malloc(rowSize);
+  if (!line) { f.close(); drawBuiltinLand(); return true; }
+  bool ok = true;
+
+  // Plik pasuje 1:1 do PROP_MAP_W x PROP_MAP_H - kopiujemy wiersze wprost
+  // (z odwroceniem pionu BMP bottom-up). Czerń traktujemy jako morze.
+  for (int dy = 0; dy < PROP_MAP_H; dy++) {
+    int sy = dy;
+    int fileK = (int)h - 1 - sy;                             // wiersz pliku (bottom-up)
+    if (f.seek(offs + (int64_t)fileK * rowSize) == -1) { ok = false; break; }
+    if (f.read(line, rowSize) != rowSize) { ok = false; break; }
+    for (int dx = 0; dx < PROP_MAP_W; dx++) {
+      uint16_t v = (uint16_t)(line[dx * 2] | (line[dx * 2 + 1] << 8));  // RGB565 LE
+      // Czerń (brak danych w BMP) potraktuj jak morze, żeby tło mapy było
+      // spójne (w podkladzie czarne obszary to niepokolorowane morze).
+      if (!v) v = PROP_LAND_SEA;
+      propMapBuf[dy * PROP_MAP_W + dx] = v;
+    }
+  }
+  free(line);
+  f.close();
+  if (!ok) { memset(propMapBuf, 0, sizeof(uint16_t) * PROP_MAP_W * PROP_MAP_H); drawBuiltinLand(); return true; }
+  return ok;
+}
+
+// Naklada granice panstw (maska 480x216, 1 bit/px) na propMapBuf - do uzycia
+// w trybie VHF/UHF PO zdekodowaniu overlayu, zeby linie byly widoczne zarowno
+// na ladzie, jak i na kolorach propagacji. Kolor: jasny, czytelny, neutralny.
+#define PROP_BORDER_COLOR 0xFFFF   // bialy
+static void propMapDrawCountryBorders() {
+  if (!propMapBuf) return;
+  for (int y = 0; y < PROP_MAP_H; y++) {
+    const uint8_t *row = &PROP_COUNTRY_RLE[(size_t)y * (PROP_MAP_W / 8)];
+    for (int x = 0; x < PROP_MAP_W; x++) {
+      if (pgm_read_byte(&row[x >> 3]) & (0x80 >> (x & 7))) {
+        propMapBuf[y * PROP_MAP_W + x] = PROP_BORDER_COLOR;
+      }
+    }
+  }
+}
+
+static void propPngInit(pngle_t *pngle, uint32_t w, uint32_t h) {
+  (void)pngle;
+  propPngW = (int)w;
+  propPngH = (int)h;
+  propPngScale = 1;
+  // cover: skala tak, by pokryc PROP_MAP_W x PROP_MAP_H (nadmiar przyciety)
+  int sw = PROP_MAP_W * 8, sh = PROP_MAP_H * 8;   // x8 zeby uniknac float na ukladach bez FPU
+  while ((propPngScale * sw) / w < 8 && (propPngScale * sh) / h < 8) {
+    if (propPngScale >= 16) break;
+    propPngScale *= 2;
+  }
+  // Wiersze overlayu odpowiadajace wyswietlanemu pasowi Europy (tryb VHF/UHF).
+  // Overlay i podklad ladow maja ten sam prostokat, wiec wystarczy przeskalowac
+  // fragment Y - patrz TROPO_SRC_Y0/Y1 i TROPO_MAP_Y0/Y1.
+  const double srcSpan = TROPO_SRC_Y1 - TROPO_SRC_Y0;
+  propTropoSrcRowTop = (float)((TROPO_MAP_Y0 - TROPO_SRC_Y0) / srcSpan * (double)h);
+  propTropoSrcRowH = (float)((TROPO_MAP_Y1 - TROPO_MAP_Y0) / srcSpan * (double)h);
+  if (propTropoSrcRowH < 1.0f) propTropoSrcRowH = 1.0f;
+  propTropoLastDstIdx = -1;
+}
+
+static void propPngDraw(pngle_t *pngle, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t rgba[4]) {
+  (void)pngle; (void)w; (void)h;
+  if (!propMapBuf) return;
+  // Dekodowanie 4K PNG (tropocast) na CPU0 moze trwac sekundy; bez oddechu
+  // glodzimy IDLE0 i task_wdt robi abort (CPU 0: PropMapFetch_Ta). Karm
+  // watchdog i oddawaj CPU w oparciu o CZAS (nie licznik pikseli - zalezy od
+  // formatu PNG: interlaced daje mniej wywolan callbacku na piksel, a same
+  // fazy IDAT potrafia subsnac dlugo bez pikseli). Co ~2 ms podpowiadany
+  // vTaskDelay(1) daje IDLE0 szanse wykonac sie i zresetowac licznik WDT.
+  static uint32_t propPngDrawCount = 0;
+  static uint32_t propPngDrawLastYieldMs = 0;
+  if ((++propPngDrawCount & 0x3FF) == 0) {   // tani licznik - tylko probkowanie
+    uint32_t nowMs = millis();
+    if ((uint32_t)(nowMs - propPngDrawLastYieldMs) >= 2) {
+      propPngDrawLastYieldMs = nowMs;
+      esp_task_wdt_reset();
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
+  }
+  if (rgba[3] < 128) return;  // przezroczysty -> zostaw tlo (podklad ladów w VHF/UHF)
+
+  if (propMapMode == 1) {
+    // Tryb VHF/UHF (tropocast). Overlay (propPngW x propPngH) i podklad ladow
+    // maja ten sam prostokat geograficzny w tym samym rzucie, wiec:
+    //   X: cala szerokosc overlayu -> cala szerokosc mapy,
+    //   Y: wiersze propTropoSrcRowTop .. +propTropoSrcRowH -> cala wysokosc mapy.
+    // propTropoSrcRowTop/H wylicza fetchPropagationMap() z georeferencji
+    // (TROPO_SRC_Y0/Y1 vs TROPO_MAP_Y0/Y1), wiec tutaj zostaje samo skalowanie.
+    if (propPngW <= 0 || propPngH <= 0) return;
+    int mx = (int)((int64_t)x * PROP_MAP_W / propPngW);
+    int srcRow = (int)((float)y - propTropoSrcRowTop);
+    if (srcRow < 0) return;
+    int my = (int)((float)srcRow * PROP_MAP_H / propTropoSrcRowH);
+    if (mx < 0 || mx >= PROP_MAP_W || my < 0 || my >= PROP_MAP_H) return;
+    // Overlay jest ~6.7x wiekszy od mapy, wiec wiele kolejnych pikseli trafia
+    // w ten sam piksel wynikowy - pomijamy duplikaty (kilkadziesiat razy mniej
+    // zapisow do PSRAM). Iteracja jest wierszami, wiec indeks nie maleje i
+    // wystarczy pamietac poprzedni.
+    int32_t dstIdx = (int32_t)my * PROP_MAP_W + mx;
+    if (dstIdx == propTropoLastDstIdx) return;
+    propTropoLastDstIdx = dstIdx;
+    propMapBuf[dstIdx] = imgRgb565(rgba[0], rgba[1], rgba[2]);
+    return;
+  }
+
+  // Tryb HF (dr2w.de): skala docelowa cały obraz do PROP_MAP_W x H.
+  int dx = (int)((uint32_t)x * PROP_MAP_W / (uint32_t)propPngW);
+  int dy = (int)((uint32_t)y * PROP_MAP_H / (uint32_t)propPngH);
+  if (dx < 0 || dx >= PROP_MAP_W || dy < 0 || dy >= PROP_MAP_H) return;
+  propMapBuf[dy * PROP_MAP_W + dx] = imgRgb565(rgba[0], rgba[1], rgba[2]);
+}
+
+// Dekoduje skompresowany PNG (w pamieci PSRAM) do propMapBuf. Wykonywane BEZ
+// NetGuard - CPU-bound petla pngle_feed nie blokuje TLS innym taskom
+// (GPS/ISS/APRS). Karmi WDT i oddaje CPU co pewna liczbe pikseli (propPngDraw).
+// Zwraca true gdy obraz zdekodowany w calosci.
+static const size_t PROP_PNG_DECODE_BUF_CAP = 4096;
+static bool propMapDecodePngBuf(const uint8_t *data, size_t total, const char *tag) {
+  pngle_t *png = pngle_new();
+  if (!png) {
+    snprintf(propMapLastError, sizeof(propMapLastError), "%s", "pngle");
+    return false;
+  }
+  pngle_set_init_callback(png, propPngInit);
+  pngle_set_draw_callback(png, propPngDraw);
+
+  // Dekodujemy z bufora - jedyne opoznienia to CPU. 45 s zapas na 4K overlay.
+  // pngle_feed zwraca skonsumowane bajty; niedojedzone pozostaja w buforze
+  // (jak w oryginalnej petli ze strumienia), wiec trzymamy carry w buf[].
+  // 4 KB bufora dekodera trzymamy w PSRAM (oszczedza DRAM).
+  static uint8_t *buf = nullptr;
+  if (buf == nullptr) {
+    buf = (uint8_t *)heap_caps_malloc(PROP_PNG_DECODE_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == nullptr) buf = (uint8_t *)malloc(PROP_PNG_DECODE_BUF_CAP);
+    if (buf == nullptr) return false;
+  }
+  size_t pos = 0;        // bajty czekajace w buf[]
+  size_t offset = 0;     // bajty juz pobrane ze zrodla
+  unsigned long decodeStartMs = millis();
+  unsigned long timeoutMs = decodeStartMs + 45000;
+  bool ok = true;
+  for (;;) {
+    // Dolej dane do bufora (do 4K), jesli zrodlo ma jeszcze bajty.
+    if (pos < PROP_PNG_DECODE_BUF_CAP && offset < total) {
+      size_t take = PROP_PNG_DECODE_BUF_CAP - pos;
+      if (take > total - offset) take = total - offset;
+      memcpy(buf + pos, data + offset, take);
+      pos += take;
+      offset += take;
+    }
+    if (pos == 0) break;          // skonczone zrodlo
+    if ((long)(millis() - timeoutMs) > 0) { ok = false; break; }
+    int fed = pngle_feed(png, buf, pos);
+    if (fed < 0) { ok = false; break; }
+    if (fed == 0) {
+      // Brak postepu. Jesli nie ma wiecej danych do dojania lub bufor pelny,
+      // to PNG jest uszkodzony/obciety - nie zapetlaj sie w nieskonczonosc.
+      if (offset >= total) { ok = false; break; }
+      if (pos >= PROP_PNG_DECODE_BUF_CAP) { ok = false; break; }
+      // Oddaj CPU takze przy braku konsumpcji (fazy naglowka/IDAT, kiedy
+      // propPngDraw jeszcze nie przycina pikseli) - inaczej IDLE0 nie
+      // zresetuje licznika i task_wdt robi abort na CPU0.
+      esp_task_wdt_reset();
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;                     // dolej i sprobuj ponownie
+    }
+    memmove(buf, buf + fed, pos - fed);
+    pos -= (size_t)fed;
+    // Karm WDT i oddaj CPU po skonsumowaniu calej porcji (propPngDraw robi to
+    // co piksel, wiec ta petla pokrywa tylko fazy bez pikseli: naglowek/IDAT).
+    esp_task_wdt_reset();
+    vTaskDelay(pdMS_TO_TICKS(1));
+    // Gwarantowany slot dla IDLE0. Samo vTaskDelay(1) NIE wystarcza, gdy inny
+    // task prio 1 (np. TLS ISS/QRZ, SGP4) jest akurat gotowy na rdzeniu 0 -
+    // FreeRTOS nie da CPU IDLE, dopoki jest gotowy task prio>=1, i task_wdt
+    // strzela "IDLE0 (CPU 0) not reset" (restart po wejsciu na VHF/UHF, 4K PNG).
+    // Raz na sekunde zjezdzamy na priorytet IDLE i oddajemy mu czas.
+    if ((uint32_t)(millis() - propIdleSlotMs) >= 1000) {
+      propIdleSlotMs = millis();
+      vTaskPrioritySet(NULL, tskIDLE_PRIORITY);
+      vTaskDelay(pdMS_TO_TICKS(2));
+      vTaskPrioritySet(NULL, propMapFetchPrio);
+    }
+  }
+  pngle_destroy(png);
+  propMapFetching = false;
+  unsigned long decodeMs = millis() - decodeStartMs;
+  if (!ok) {
+    Serial.printf("[PROP] %s decode FAIL po %lums (%u/%u B)\n", tag, decodeMs, (unsigned)offset, (unsigned)total);
+    snprintf(propMapLastError, sizeof(propMapLastError), "%s", "Zły PNG / timeout");
+    propMapReady = false;
+    return false;
+  }
+  Serial.printf("[PROP] %s OK w %lums (%u B -> %dx%d)\n", tag, decodeMs, (unsigned)offset, propPngW, propPngH);
+  return true;
+}
+
+// Pobiera mape propagacji dla aktualnego pasma/regionu i godziny UTC.
+// Dekoduje PNG do propMapBuf (PSRAM). Zwraca true gdy mapa gotowa.
+// Wywolywane z tasku tla (propMapFetchBgTask) - trzyma propMapMux,
+// zeby UI nie czytal bufora podczas nadpisywania.
+bool fetchPropagationMap() {
+  // NetGuard jest brane PER BRANCH (tylko na czas pobierania PNG do PSRAM),
+  // NIE na czas CPU-bound dekodowania pngle - patrz fetchPropagationMapVhf().
+  // Tutaj zostaje tylko propMapMux (ochrona bufora mapy).
+  if (propMapMux && xSemaphoreTake(propMapMux, pdMS_TO_TICKS(100)) != pdTRUE) {
+    snprintf(propMapLastError, sizeof(propMapLastError), "%s", "mapa zajęta");
+    propMapFetching = false;
+    return false;
+  }
+
+  propMapLastError[0] = 0;
+  // Wybierz bufor biezacego trybu - drugi tryb ma wlasny (cache darmowy w
+  // PSRAM, ~207 kB), dzieki czemu powrot do niego nie wymaga ponownego
+  // dekodowania overlayu 4K.
+  uint16_t **slot = (propMapMode == 1) ? &propMapBufVhf : &propMapBufHf;
+  if (*slot == nullptr) {
+    *slot = (uint16_t*)heap_caps_malloc(sizeof(uint16_t) * PROP_MAP_W * PROP_MAP_H, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (*slot == nullptr) {
+      snprintf(propMapLastError, sizeof(propMapLastError), "%s", "Pamięć mapy (PSRAM)");
+      propMapFetching = false;
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+  }
+  propMapBuf = *slot;   // aktywny alias = bufor tego trybu
+  // Pobieranie uniewaznia cache trybu; sukces zapisze go z powrotem.
+  if (propMapMode == 1) propMapReadyVhf = false; else propMapReadyHf = false;
+
+  if (propMapMode == 1) {
+    // VHF/UHF: podklad ladow (BMP z LittleFS albo wbudowana maska 1-bit),
+    // na nim overlay - przezroczyste piksele zostawiaja lad/morze.
+    memset(propMapBuf, 0, sizeof(uint16_t) * PROP_MAP_W * PROP_MAP_H);
+    loadLandToBuffer();
+  } else {
+    memset(propMapBuf, 0, sizeof(uint16_t) * PROP_MAP_W * PROP_MAP_H);
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    snprintf(propMapLastError, sizeof(propMapLastError), "%s", "WiFi offline");
+    propMapFetching = false;
+    xSemaphoreGive(propMapMux);
+    return false;
+  }
+
+  int hour = propUtcHour();
+  if (hour < 0) hour = 12;  // brak RTC - uzyj poludnia jako bezpiecznej wartosci
+
+  if (propMapMode == 1) {
+    // VHF/UHF (tropocast.eu): overlay aktualnej godziny (kroki co 3h: 3..24).
+    // Plain HTTP (bez TLS) potrzebuje tylko kilku KB DRAM, wiec guard jest
+    // niski (~8 KB) - mapa ma sie pobierac takze przy ~29 KB wolnego RAM.
+    if (ESP.getFreeHeap() < 8000) {
+      Serial.printf("[PROP] VHF: heap krytycznie niski (%u B) - odraczam pobranie.\n", (unsigned)ESP.getFreeHeap());
+      snprintf(propMapLastError, sizeof(propMapLastError), "RAM %u", (unsigned)ESP.getFreeHeap());
+      propMapFetching = false;
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+    int tropoHour = propMapHourKey(hour);
+    char urlBuf[200];
+    snprintf(urlBuf, sizeof(urlBuf), TROPO_URL TROPO_QUERY, tropoHour);
+    String url = String(urlBuf);
+    Serial.printf("[PROP] VHF/UHF fetching: %s\n", url.c_str());
+
+    // Pobierz CALY skompresowany PNG do PSRAM, trzymajac NetGuard tylko przez
+    // czas transferu (krotki). Po http.end() NetGuard jest zwalniany (RAII) i
+    // CPU-bound dekodowanie pngle dziala BEZ blokowania TLS innym taskom.
+    if (!propPngStaging) {
+      propPngStaging = (uint8_t*)heap_caps_malloc(PROP_PNG_STAGING_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!propPngStaging) {
+        snprintf(propMapLastError, sizeof(propMapLastError), "%s", "Pamięć PNG (PSRAM)");
+        propMapFetching = false;
+        xSemaphoreGive(propMapMux);
+        return false;
+      }
+    }
+    size_t pngLen = 0;
+    {
+      // VHF/UHF overlay (tropocast.eu) dziala przez PLAIN HTTP - nie uzywamy
+      // TLS, wiec nie potrzeba ~40 KB DRAM na kontekst mbedTLS (start_ssl_client
+      // potrafi zwrocic -32512 przy stluczonym heapie). Mapa pobiera sie nawet
+      // przy ~29 KB wolnego RAM. Nie bierzemy tez NetGuard (to nie TLS - gniazdo
+      // plain HTTP jest tanie i nie dzieli puli TLS z reszta).
+      WiFiClient client;
+      HTTPClient http;
+      http.setTimeout(15000);
+      if (!http.begin(client, url)) {
+        snprintf(propMapLastError, sizeof(propMapLastError), "%s", "HTTP begin");
+        propMapFetching = false;
+        xSemaphoreGive(propMapMux);
+        return false;
+      }
+      int httpCode = http.GET();
+      Serial.printf("[PROP] VHF GET -> HTTP %d\n", httpCode);
+      if (httpCode != HTTP_CODE_OK) {
+        snprintf(propMapLastError, sizeof(propMapLastError), "HTTP %d (h=%02d)", httpCode, tropoHour);
+        http.end();
+        propMapFetching = false;
+        xSemaphoreGive(propMapMux);
+        return false;
+      }
+      WiFiClient *stream = http.getStreamPtr();
+      int32_t total = http.getSize();  // Content-Length, -1 gdy brak
+      // Overlay to ~193-245 kB skompresowanych; pobieraj porcjami do PSRAM.
+      unsigned long timeoutMs = millis() + 45000;
+      uint32_t dlLastYieldMs = millis();
+      while (total > 0 ? (int32_t)pngLen < total : (stream->connected() || pngLen > 0)) {
+        if ((long)(millis() - timeoutMs) > 0) break;
+        if (pngLen >= PROP_PNG_STAGING_CAP) { snprintf(propMapLastError, sizeof(propMapLastError), "%s", "PNG za duży"); break; }
+        esp_task_wdt_reset();
+        while (stream->available() && pngLen < PROP_PNG_STAGING_CAP) {
+          int len = stream->read(propPngStaging + pngLen, PROP_PNG_STAGING_CAP - pngLen);
+          if (len <= 0) break;
+          pngLen += (size_t)len;
+          // Szybka siec potrafi trzymac available()=true przez dlugo; oddawaj
+          // CPU cyklicznie, zeby IDLE0 nie przegapil okna WDT (jak w dekodzie).
+          if ((uint32_t)(millis() - dlLastYieldMs) >= 5) {
+            dlLastYieldMs = millis();
+            vTaskDelay(pdMS_TO_TICKS(1));
+          }
+        }
+        if (!stream->available()) {
+          if (total > 0 && (int32_t)pngLen >= total) break;
+          if (!stream->connected()) break;
+          delay(5);
+          continue;
+        }
+      }
+      http.end();  // NetGuard wyjdzie ze scope -> zwolniony przed dekodowaniem
+    }
+
+    if (pngLen == 0) {
+      // Stream pusty / timeout przed danymi
+      if (strlen(propMapLastError) == 0) snprintf(propMapLastError, sizeof(propMapLastError), "%s", "Brak danych PNG");
+      Serial.printf("[PROP] VHF download FAIL (%u B)\n", (unsigned)pngLen);
+      propMapFetching = false;
+      propMapReady = false;
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+
+    // Dekoduj z PSRAM do propMapBuf (bez NetGuard - inni moga uzywac TLS).
+    bool ok = propMapDecodePngBuf(propPngStaging, pngLen, "VHF");
+    propMapFetching = false;
+    if (!ok) {
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+    // Granice panstw na wierzchu overlayu (widoczne na lądzie i kolorach).
+    propMapDrawCountryBorders();
+    // Cache trybu VHF aktualizowany ZAWSZE (powrot HF->VHF = natychmiast).
+    propMapReadyVhf = true;
+    propMapHourVhf = tropoHour;
+    // Aktywne stany nadpisz tylko, gdy VHF jest wlasnie wybranym trybem -
+    // fetch tla innego trybu nie moze clobberowac stanu aktywnego ekranu.
+    if (propMapMode == 1) {
+      propMapReady = true;
+      propMapModeLoaded = 1;   // w buforze jest mapa VHF/UHF
+      propMapUtcHour = tropoHour;
+      // tropocast nie ma regionow - zapisujemy BIEZACY indeks, bo UI porownuje
+      // propMapRegionUsed z propRegionIndex. Stale 0 przy regionie != 0
+      // oznaczalo "region sie zmienil" co cykl i kolejna petle pobieran 4K PNG.
+      propMapRegionUsed = propRegionIndex;
+      propMapLastOkAtMs = millis();
+    }
+    xSemaphoreGive(propMapMux);
+    return true;
+  }
+
+  // dr2w.de wymaga godziny z wiodacym zerem (dr2w_<pasmo>_HH.png, HH=00..23).
+  // Godzina jako int (np. 9) -> "dr2w_40M_9.png" = HTTP 404.
+  char hourStr[3];
+  snprintf(hourStr, sizeof(hourStr), "%02d", hour);
+  String url = String(PROP_MAP_URL_BASE) + PROP_MAP_REGIONS[propRegionIndex] + "/" +
+               PROP_MAP_BANDS[propBandIndex] + "/dr2w_" + PROP_MAP_BANDS[propBandIndex] + "_" + hourStr + ".png";
+  Serial.printf("[PROP] fetching: %s\n", url.c_str());
+
+  // dr2w.de WYMAGA TLS: kazde http:// zwraca 301 -> https (serwer przekierowuje
+  // na TLS; nie da sie tego ominac przez plain HTTP). Uzywamy wiec WiFiClientSecure
+  // + NetGuard (1 TLS naraz). Kontekst mbedTLS (setInsecure) to ~35-40 KB DRAM,
+  // wiec przy bardzo stluczonym heapie pomijamy probe z "RAM..." zamiast -1.
+  // Prog 38000 B (zamiast wczesniejszego 45000): przy aktywnym BLE i pelnej
+  // liscie uslug heap stabilizuje sie w okolicy 20-40 KB, wiec 45K nigdy nie
+  // bylo osiagalne i mapa HF NIGDY sie nie ladowala. Pobieranie celowo zostaje
+  // niskopriorytetowe - bgtask podejmie probe przy nastepnym wejsciu/zmianie
+  // pasma (retry co 60 s), gdy heap akurat podskoczy.
+  if (ESP.getFreeHeap() < 38000) {
+    Serial.printf("[PROP] HF: heap za niski (%u B) - odraczam pobranie mapy.\n", (unsigned)ESP.getFreeHeap());
+    snprintf(propMapLastError, sizeof(propMapLastError), "RAM %u", (unsigned)ESP.getFreeHeap());
+    propMapFetching = false;
+    xSemaphoreGive(propMapMux);
+    return false;
+  }
+
+  // Pobierz CALY PNG do PSRAM pod NetGuard, potem dekoduj bez niego (jak VHF).
+  if (!propPngStaging) {
+    propPngStaging = (uint8_t*)heap_caps_malloc(PROP_PNG_STAGING_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!propPngStaging) {
+      snprintf(propMapLastError, sizeof(propMapLastError), "%s", "Pamięć PNG (PSRAM)");
+      propMapFetching = false;
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+  }
+  size_t pngLen = 0;
+  {
+    // Krótkie okno oczekiwania na pulę TLS (np. gdy w tle trwa ISS/QRZ), zamiast
+    // natychmiastowej rezygnacji przy przełączaniu pasm HF. Dłużej niż 300 ms nie
+    // czekamy - przy stałej kontencji lepiej pokazać błąd i spróbować za chwilę.
+    NetGuard netGuard(300);
+    if (!netGuard.acquired()) {
+      snprintf(propMapLastError, sizeof(propMapLastError), "%s", "TLS zajęte");
+      propMapFetching = false;
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(15000);
+    if (!http.begin(client, url)) {
+      snprintf(propMapLastError, sizeof(propMapLastError), "%s", "HTTP begin");
+      propMapFetching = false;
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+
+    int httpCode = http.GET();
+    Serial.printf("[PROP] GET -> HTTP %d\n", httpCode);
+    if (httpCode != HTTP_CODE_OK) {
+      // Krotkie okno na przejsciowe bledy (5xx, timeout -1, rozlaczenie) -
+      // dr2w.de bywa wolny, a przy przelaczaniu pasm pierwsze GET potrafi
+      // dac -1 (wspoldzielony pul gniazd TLS / chwilowe przeciazenie). Druga
+      // probe robimy TYLKO dla -1 i 5xx; 4xx (np. 404 przy zlym pasmie) to
+      // blad trwaly - bez retry.
+      if (httpCode == -1 || httpCode >= 500) {
+        delay(200);
+        httpCode = http.GET();
+        Serial.printf("[PROP] retry GET -> HTTP %d\n", httpCode);
+      }
+    }
+    if (httpCode != HTTP_CODE_OK) {
+      snprintf(propMapLastError, sizeof(propMapLastError), "HTTP %d (h=%02d)", httpCode, hour);
+      http.end();
+      propMapFetching = false;
+      xSemaphoreGive(propMapMux);
+      return false;
+    }
+
+    WiFiClient *stream = http.getStreamPtr();
+    int32_t total = http.getSize();  // Content-Length, -1 gdy brak
+    unsigned long timeoutMs = millis() + 45000;
+    uint32_t dlLastYieldMs = millis();
+    while (total > 0 ? (int32_t)pngLen < total : (stream->connected() || pngLen > 0)) {
+      if ((long)(millis() - timeoutMs) > 0) break;
+      if (pngLen >= PROP_PNG_STAGING_CAP) { snprintf(propMapLastError, sizeof(propMapLastError), "%s", "PNG za duży"); break; }
+      esp_task_wdt_reset();
+      while (stream->available() && pngLen < PROP_PNG_STAGING_CAP) {
+        int len = stream->read(propPngStaging + pngLen, PROP_PNG_STAGING_CAP - pngLen);
+        if (len <= 0) break;
+        pngLen += (size_t)len;
+        if ((uint32_t)(millis() - dlLastYieldMs) >= 5) {
+          dlLastYieldMs = millis();
+          vTaskDelay(pdMS_TO_TICKS(1));
+        }
+      }
+      if (!stream->available()) {
+        if (total > 0 && (int32_t)pngLen >= total) break;
+        if (!stream->connected()) break;
+        delay(5);
+        continue;
+      }
+    }
+    http.end();
+  }
+
+  if (pngLen == 0) {
+    if (strlen(propMapLastError) == 0) snprintf(propMapLastError, sizeof(propMapLastError), "%s", "Brak danych PNG");
+    Serial.printf("[PROP] HF download FAIL (%u B)\n", (unsigned)pngLen);
+    propMapFetching = false;
+    propMapReady = false;
+    xSemaphoreGive(propMapMux);
+    return false;
+  }
+
+  // Dekoduj z PSRAM do propMapBuf (bez NetGuard).
+  bool ok = propMapDecodePngBuf(propPngStaging, pngLen, "HF");
+  propMapFetching = false;
+  if (!ok) {
+    xSemaphoreGive(propMapMux);
+    return false;
+  }
+  // Cache trybu HF aktualizowany ZAWSZE.
+  propMapReadyHf = true;
+  propMapHourHf = hour;
+  propMapRegionHf = propRegionIndex;
+  // Aktywne stany nadpisz tylko, gdy HF jest wlasnie wybranym trybem.
+  if (propMapMode == 0) {
+    propMapReady = true;
+    propMapModeLoaded = 0;   // w buforze jest mapa HF
+    propMapUtcHour = hour;
+    propMapRegionUsed = propRegionIndex;
+    propMapLastOkAtMs = millis();
+  }
+  xSemaphoreGive(propMapMux);
+  return true;
+}
+
+// Zadanie tla: pobiera/dekoduje mape propagacji poza UI_Task (inaczej dotyk
+// i wyjscie z ekranu zamieralyby na czas TLS+168 kB+pngle). Wzorzec jak
+// sondeFetchBgTask. UI tylko ustawia propMapFetchReq i czeka na propMapFetchDone.
+static void propMapFetchBgTask(void *param) {
+  (void)param;
+  // Priorytet decode-taska zapamietany dla gwarantowanego ustapienia IDLE0
+  // (gwarancyjny slot IDLE0 w propMapDecodePngBuf).
+  propMapFetchPrio = uxTaskPriorityGet(NULL);
+  for (;;) {
+    while (!propMapFetchReq) {
+      vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    propMapFetchReq = false;
+    // Nie ruszaj WiFi gdy przychodzi alert APRS / tryb budzenia / modal -
+    // pobieranie mapy jest niskopriorytetowe i moze poczekac.
+    while ((aprsAlertScreenActive || screenSleepActive || alarmRinging) && !propMapFetchReq) {
+      vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (propMapFetchReq) continue;   // pojawilo sie nowe zadanie - pobierzesz je
+
+    // Debounce: mapa juz gotowa, a zadanie przyszlo wczesniej niz
+    // PROP_MAP_MIN_REFETCH_MS po udanym pobraniu i dotyczy tego samego
+    // stanu (mode/region/pasmo) - pomijamy, zeby UI nie krecilo 28 s
+    // pngle w nieskonczonosc (te same dane). Reczne zmiany paska (touch)
+    // ustawiaja propMapLastOpMs=0, wiec one zawsze przechodza.
+    // Warunek propMapModeLoaded == propMapMode: INNY tryb NIE jest debounce'owany
+    // - inaczej niedokonczone pobieranie starego trybu (jeszcze wiszace w tasku)
+    // ustawiloby swiezy propMapLastOkAtMs i zaglusilo prosbe o nowy tryb.
+    if (propMapReady && propMapModeLoaded == propMapMode && propMapLastOkAtMs != 0 &&
+        (long)(millis() - propMapLastOkAtMs) < (long)PROP_MAP_MIN_REFETCH_MS) {
+      propMapLastFailAtMs = millis();   // unikaj natychmiastowego powrotu przez drawSunSpots
+      propMapFetching = false;          // mapa jest gotowa - wroc do normalnego stanu
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    propMapFetching = true;   // UI pokaze "LADOWANIE..." caly czas trwania fetcha
+    propMapFetchBusy = true;
+    propMapFetchDone = false;
+    bool fetchOk = fetchPropagationMap();   // ustawia propMapReady/LastError/Fetching
+    if (!fetchOk) propMapLastFailAtMs = millis();
+    propMapFetchDone = true;
+    propMapFetchBusy = false;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// Obszary dotykowe przyciskow na ekranie PROPAGACJA. Geometria identyczna jak
+// w drawSunSpotsBody(). Returns: 1=zmieniono pasmo/region/tryb, 0=nietrafione.
+bool handlePropagationTouch(uint16_t x, uint16_t y) {
+  if (inMenu) return false;
+
+  // Przełącznik trybu [HF] [VHF/UHF] w nagłówku (rysowany w drawSunSpots).
+  // [HF] = x 294..328, [VHF/UHF] = x 330..398, y 6..24.
+  if (y >= 4 && y <= 26 && x >= 292 && x <= 400) {
+    bool modeHF = (x < 330);
+    int newMode = modeHF ? 0 : 1;
+    if (propMapMode != newMode) {
+      int oldMode = propMapMode;
+      // Zapamietaj stan obecnego trybu w JEGO cache (powrot = natychmiast).
+      if (oldMode == 1) { propMapReadyVhf = propMapReady;  propMapHourVhf = propMapUtcHour; }
+      else              { propMapReadyHf = propMapReady;   propMapHourHf  = propMapUtcHour;  propMapRegionHf = propMapRegionUsed; }
+      propMapMode = newMode;
+      // Przelacz aktywny bufor TYLKO, gdy zadne pobieranie nie trwa (bgtask
+      // trzyma wtedy propMapBuf przez caly fetch - inaczej wyscig z pngle).
+      if (!propMapFetching && !propMapFetchBusy) {
+        propMapBuf = (newMode == 1) ? propMapBufVhf : propMapBufHf;
+      }
+      // Przywroc stan aktywnego trybu z jego cache.
+      if (newMode == 1) { propMapReady = propMapReadyVhf; propMapUtcHour = propMapHourVhf; propMapRegionUsed = propMapRegionHf; }
+      else              { propMapReady = propMapReadyHf;  propMapUtcHour = propMapHourHf;  propMapRegionUsed = propMapRegionHf; }
+      propMapModeLoaded = newMode;
+      // Czy cache jest swiezy (godzina / region)?
+      bool cacheOk = false;
+      if (propMapReady) {
+        int utcH = propUtcHour();
+        bool stale = (utcH >= 0) && (propMapUtcHour != propMapHourKey(utcH));
+        if (newMode != 1 && propMapRegionUsed != propRegionIndex) stale = true;
+        cacheOk = !stale;
+      }
+      if (cacheOk) {
+        propMapFetching = false;
+        propMapFetchReq = false;
+        propMapLastFailAtMs = 0;
+        propMapLastOkAtMs = millis();
+        drawScreen(SCREEN_SUN_SPOTS);
+        return true;
+      }
+      propMapReady = false;
+      propMapModeLoaded = -1;   // bufor bedzie pasowal dopiero po pobraniu nowego trybu
+      propMapFetching = true;
+      propMapLastFailAtMs = 0;   // reczna zmiana trybu - natychmiastowy retry
+      propMapLastOkAtMs = 0;     // omin debounce bgtask (reczna zmiana)
+      propMapFetchReq = true;
+      drawScreen(SCREEN_SUN_SPOTS);
+    }
+    return true;
+  }
+
+  // W trybie VHF/UHF pasek gorny (regiony) to tylko statyczny podpis
+  // "2m / 70cm (jedna mapa)" i pasek dolny to tez statyczny podpis "VHF/UHF"
+  // - tryb zmieniasz wyłącznie przelacznikiem w prawym gornym rogu.
+
+  if (y >= 250 && y <= 267) {
+    if (propMapMode == 1) {
+      // Brak przyciskow do wyboru pasma/regionu - strefa martwa.
+      return true;
+    }
+    // Tryb HF: pasek regionow (y 252..264). Strefa dotyku poszerzona (250..267)
+    // ponad wizualny pasek, bo cienkie kafelki trudno trafic precyzyjnie;
+    // nawigacja w rogach startuje od y>=296 (handleScreenSwitchTouch), wiec
+    // nic nie koliduje.
+    int gap = 3;
+    int total = PROP_MAP_REGIONS_COUNT;
+    int rw = (480 - 8 - gap * (total - 1)) / total;
+    for (int i = 0; i < total; i++) {
+      int rx = 4 + i * (rw + gap);
+      if (x >= rx && x <= (rx + rw)) {
+        if (propRegionIndex != i) {
+          propRegionIndex = i;
+          propRegionManualSelect = true;
+          propMapReady = false;
+          propMapFetching = true;
+          propMapLastFailAtMs = 0;  // reczna zmiana regionu - natychmiastowy retry
+          propMapLastOkAtMs = 0;    // omin debounce bgtask (reczna zmiana)
+          propMapFetchReq = true;   // task tla pobierze nowa mape
+          drawScreen(SCREEN_SUN_SPOTS);   // natychmiastowa odpowiedz: nowe podswietlenie + status
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (y >= 268 && y <= 294) {
+    if (propMapMode == 1) {
+      // przełącznik trybu: [HF] [VHF/UHF]
+      int gap = 3;
+      int total = 2;
+      int bw = (480 - 8 - gap * (total - 1)) / total;
+      // Dolne przyciski [HF] [VHF/UHF] zlikwidowane - tryb zmienia sie tylko
+      // przelacznikiem w prawym gornym rogu. Dotyk w tym pasie nie robi nic.
+      return false;
+    }
+    // Tryb HF: pasek pasm (y 268..280). Strefa dotyku poszerzona (268..294)
+    // w dol, do samej nawigacji ekranow (y>=296), zeby latwiej trafic pasek.
+    int gap = 3;
+    int total = PROP_MAP_BANDS_COUNT;
+    int bw = (480 - 8 - gap * (total - 1)) / total;
+    for (int i = 0; i < total; i++) {
+      int bx = 4 + i * (bw + gap);
+      if (x >= bx && x <= (bx + bw)) {
+        if (propBandIndex != i) {
+          propBandIndex = i;
+          propMapReady = false;
+          propMapFetching = true;
+          propMapLastFailAtMs = 0;  // reczna zmiana pasma - natychmiastowy retry
+          propMapLastOkAtMs = 0;    // omin debounce bgtask (reczna zmiana)
+          propMapFetchReq = true;   // task tla pobierze nowa mape
+          drawScreen(SCREEN_SUN_SPOTS);   // natychmiastowa odpowiedz: nowe podswietlenie + status
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return false;
 }
 
 void updateScreen3Clock() {
@@ -11374,6 +14802,28 @@ uint32_t computeScreen3Signature() {
     }
   }
 
+  // Stan mapy propagacji - zmiana wymusza przerysowanie.
+  hash ^= (uint32_t)propMapReady;
+  hash *= fnvPrime;
+  hash ^= (uint32_t)(uint8_t)propBandIndex;
+  hash *= fnvPrime;
+  hash ^= (uint32_t)(uint8_t)propRegionIndex;
+  hash *= fnvPrime;
+  hash ^= (uint32_t)(uint8_t)propVhfBandIdx;
+  hash *= fnvPrime;
+  hash ^= (uint32_t)(uint8_t)propMapMode;
+  hash *= fnvPrime;
+  hash ^= (uint32_t)(uint8_t)propMapModeLoaded;
+  hash *= fnvPrime;
+  hash ^= (uint32_t)(uint8_t)propMapUtcHour;
+  hash *= fnvPrime;
+  hash ^= (uint32_t)propMapFetching;
+  hash *= fnvPrime;
+  for (size_t i = 0; i < strlen(propMapLastError); i++) {
+    hash ^= (uint8_t)propMapLastError[i];
+    hash *= fnvPrime;
+  }
+
   return hash;
 }
 
@@ -11386,71 +14836,210 @@ static uint16_t conditionColor(String cond) {
   return TFT_LIGHTGREY;
 }
 
-void drawSunSpotsBody() {
-  const int bodyTop = 32;
-  const int bodyBottom = 220;
-  tft.fillRect(0, bodyTop, 480, bodyBottom - bodyTop, TFT_BLACK);
+// Pozycja QTH na mapie VHF/UHF (tropocast, web-mercator, lon -23.5..62.5,
+// pas lat 62.0..37.8 = TROPO_MAP_Y0/Y1). Zwraca false gdy poza obszarem mapy.
+static bool propQthScreenPos(double lat, double lon, int &outX, int &outY) {
+  if (lon < -23.5 || lon > 62.5) return false;
+  const double phi = lat * 3.14159265358979323846 / 180.0;
+  const double yN = (3.14159265358979323846 - log(tan(3.14159265358979323846 / 4.0 + phi / 2.0))) / (2.0 * 3.14159265358979323846);
+  if (yN < TROPO_MAP_Y0 || yN > TROPO_MAP_Y1) return false;
+  outX = (int)((lon - (-23.5)) / (62.5 - (-23.5)) * PROP_MAP_W);
+  outY = (int)((yN - TROPO_MAP_Y0) / (TROPO_MAP_Y1 - TROPO_MAP_Y0) * PROP_MAP_H);
+  return true;
+}
 
-  String sfiText = propagationData.valid && propagationData.sfi.length() ? propagationData.sfi : "--";
-  String kText = propagationData.valid && propagationData.kindex.length() ? propagationData.kindex : "--";
-  String aText = propagationData.valid && propagationData.aindex.length() ? propagationData.aindex : "--";
-  String updatedText = propagationData.valid && propagationData.updated.length() ? propagationData.updated : "--";
-
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_DARKGREY);
-  tft.setCursor(10, 52);
-  tft.print("SFI");
-
-  tft.setTextSize(4);
-  tft.setTextColor(TFT_GREEN);
-  int sfiWidth = sfiText.length() * 24;
-  tft.setCursor(460 - sfiWidth, 44);
-  tft.print(sfiText);
-
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_DARKGREY);
-  tft.setCursor(10, 100);
-  tft.print("K-INDEX");
-
-  float kVal = kText.length() ? kText.toFloat() : -1.0f;
-  uint16_t kColor = TFT_LIGHTGREY;
-  if (kVal >= 0.0f) {
-    kColor = (kVal < 4.0f) ? TFT_GREEN : (kVal < 6.0f) ? TFT_ORANGE : TFT_RED;
+// Czerwona kropka QTH stacji na mapie VHF/UHF. Pozycja z aktualnej pozycji
+// uzytkownika (userLat/userLon): lokator zapisany w ustawieniach, a gdy jest
+// FIX GPS - pozycja GPS (dziala tez bez internetu). Rysowana po mapie, z bialym
+// obrysem dla czytelnosci na kolorach propagacji.
+static void propDrawQthDot() {
+  if (!userLatLonValid) return;
+  int px = 0, py = 0;
+  if (!propQthScreenPos(userLat, userLon, px, py)) return;
+  int sx = px, sy = PROP_MAP_TOP + py;
+  tft.fillCircle(sx, sy, 6, TFT_WHITE);
+  tft.fillCircle(sx, sy, 4, TFT_RED);
+  // Podpis lokatora pod kropka, jesli sie zmiesci na ekranie.
+  if (userLocator.length() >= 4) {
+    String lbl = userLocator;
+    lbl.toUpperCase();
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_WHITE, 0x0000);
+    int lx = sx - tft.textWidth(lbl) / 2;
+    if (lx < 0) lx = 0;
+    if (lx + tft.textWidth(lbl) > PROP_MAP_W) lx = PROP_MAP_W - tft.textWidth(lbl);
+    int ly = sy + 8;
+    if (ly + 8 > PROP_MAP_BOTTOM) ly = sy - 10;
+    tft.setCursor(lx, ly);
+    tft.print(lbl);
   }
-  tft.setTextSize(4);
-  tft.setTextColor(kColor);
-  int kWidth = kText.length() * 24;
-  tft.setCursor(460 - kWidth, 92);
-  tft.print(kText);
+}
 
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_DARKGREY);
-  tft.setCursor(10, 148);
-  tft.print("A-INDEX");
+void drawSunSpotsBody() {
+  // Obszar mapy: prawie caly ekran (PROP_MAP_TOP..PROP_MAP_BOTTOM).
+  tft.fillRect(0, PROP_MAP_TOP, PROP_MAP_W, PROP_MAP_H, TFT_BLACK);
 
-  tft.setTextSize(4);
-  tft.setTextColor(TFT_CYAN);
-  int aWidth = aText.length() * 24;
-  tft.setCursor(460 - aWidth, 140);
-  tft.print(aText);
+  // Pokaz mape TYLKO gdy jej tryb (propMapModeLoaded) zgadza sie z wybranym
+  // trybem (propMapMode). Inaczej po zmianie trybu przez moment (lub gdy nowa
+  // mapa sie nie pobrala) pokazywalaby sie mapa drugiego trybu.
+  if (propMapReady && propMapModeLoaded == propMapMode) {
+    // Wskaz bufor AKTYWNEGO trybu - tlo moglo w miedzyczasie pobrac mape
+    // drugiego trybu i podmienic alias (osobne bufory HF / VHF w PSRAM).
+    propMapBuf = (propMapMode == 1) ? propMapBufVhf : propMapBufHf;
+    if (propMapBuf) {
+      // Mapa gotowa -> wyluzuj caly bufor. Trzymaj mutex, by task tla nie
+      // nadpisywal bufora w trakcie czytania (tft.pushImage).
+      if (propMapMux && xSemaphoreTake(propMapMux, pdMS_TO_TICKS(200)) == pdTRUE) {
+        const bool oldSwap = tft.getSwapBytes();
+        tft.setSwapBytes(true);
+        tft.pushImage(0, PROP_MAP_TOP, PROP_MAP_W, PROP_MAP_H, propMapBuf);
+        tft.setSwapBytes(oldSwap);
+        xSemaphoreGive(propMapMux);
+      }
+      // Czerwona kropka QTH stacji tylko na mapie VHF/UHF (tropo Europe).
+      if (propMapMode == 1) propDrawQthDot();
+    }
+  } else {
+    // Mapa niedostepna: wyswietl status ladowania / blad.
+    int hour = propUtcHour();
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_LIGHTGREY);
+    tft.setCursor(20, 90);
+    tft.print("PROPAGACJA MAPA");
+    tft.setTextColor(TFT_DARKGREY);
+    tft.setCursor(20, 108);
+    if (propMapMode == 1) {
+      tft.print("tryb: VHF/UHF  pasmo: ");
+      tft.print(TROPO_BANDS[propVhfBandIdx]);
+      tft.print("  region: EU");
+    } else {
+      tft.print("pasmo: ");
+      tft.print(PROP_MAP_BANDS[propBandIndex]);
+      tft.print("  region: ");
+      tft.print(PROP_MAP_REGIONS_FULL[propRegionIndex]);
+    }
+    tft.setCursor(20, 126);
+    tft.print("UTC ");
+    if (hour >= 0) tft.print(hour); else tft.print("--");
 
+    if (propMapFetching) {
+      tft.setTextColor(TFT_YELLOW);
+      tft.setCursor(20, 150);
+      tft.print("LADOWANIE...");
+    } else if (strlen(propMapLastError)) {
+      tft.setTextColor(TFT_RED);
+      tft.setCursor(20, 150);
+      tft.print(sanitizePolishToAscii(String(tr(TR_ERROR_PREFIX))));
+      tft.print(propMapLastError);
+    } else {
+      tft.setTextColor(TFT_DARKGREY);
+      tft.setCursor(20, 150);
+      tft.print("Dotknij pasma / regionu");
+    }
+  }
+
+  // --- Pasek regionow (y 252..264). W trybie VHF/UHF: jedna wspolna mapa
+  // tropocast na Europe (2m i 70cm dziela identyczny overlay) - wiec bez
+  // przyciskow wyboru pasma; tylko statyczny podpis. ---
+  int gap = 3;
+  if (propMapMode == 1) {
+    int ry = 252, rh = 12;
+    tft.fillRoundRect(4, ry, PROP_MAP_W - 8, rh, 3, 0x1082);
+    tft.drawRoundRect(4, ry, PROP_MAP_W - 8, rh, 3, 0x4208);
+    const uint8_t *cl2 = vlwFontCached(ROBOTO_FONT12_FILE);
+    if (cl2) tft.loadFont(cl2);
+    else tft.setTextSize(1);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_LIGHTGREY);
+    tft.drawString("2m / 70cm (jedna mapa)", PROP_MAP_W / 2, ry + rh / 2);
+    if (cl2) tft.unloadFont();
+    tft.setTextDatum(TL_DATUM);
+  } else {
+    int totalR = PROP_MAP_REGIONS_COUNT;
+    int rw = (PROP_MAP_W - 8 - gap * (totalR - 1)) / totalR;
+    int ry = 252, rh = 12;
+    for (int i = 0; i < totalR; i++) {
+      int rx = 4 + i * (rw + gap);
+      if (i == propRegionIndex) {
+        tft.fillRoundRect(rx, ry, rw, rh, 3, TFT_CYAN);
+        tft.drawRoundRect(rx, ry, rw, rh, 3, TFT_WHITE);
+        tft.setTextColor(TFT_BLACK);
+      } else {
+        tft.fillRoundRect(rx, ry, rw, rh, 3, 0x1082);  // ciemna karta
+        tft.drawRoundRect(rx, ry, rw, rh, 3, 0x4208);
+        tft.setTextColor(TFT_LIGHTGREY);
+      }
+      const uint8_t *cl2 = vlwFontCached(ROBOTO_FONT12_FILE);
+      if (cl2) tft.loadFont(cl2);
+      else tft.setTextSize(1);
+      tft.setTextDatum(MC_DATUM);
+      tft.drawString(PROP_MAP_REGIONS_LBL[i], rx + rw / 2, ry + rh / 2);
+      if (cl2) tft.unloadFont();
+      tft.setTextDatum(TL_DATUM);
+    }
+  }
+
+  // --- Pasek pasm (y 268..280). W trybie VHF/UHF: dolne przyciski [HF][VHF/UHF]
+// zlikwidowane (tryb zmieniasz tylko przelacznikiem w prawym gornym rogu);
+// tu tylko statyczny podpis. ---
+  if (propMapMode == 1) {
+    int by = 268, bh = 12;
+    tft.fillRoundRect(4, by, PROP_MAP_W - 8, bh, 3, 0x1082);
+    tft.drawRoundRect(4, by, PROP_MAP_W - 8, bh, 3, 0x4208);
+    const uint8_t *clb = vlwFontCached(ROBOTO_FONT12_FILE);
+    if (clb) tft.loadFont(clb);
+    else tft.setTextSize(1);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_LIGHTGREY);
+    tft.drawString("VHF/UHF", PROP_MAP_W / 2, by + bh / 2);
+    if (clb) tft.unloadFont();
+    tft.setTextDatum(TL_DATUM);
+  } else {
+    int totalB = PROP_MAP_BANDS_COUNT;
+    int bw = (PROP_MAP_W - 8 - gap * (totalB - 1)) / totalB;
+    int by = 268, bh = 12;
+    for (int i = 0; i < totalB; i++) {
+      int bx = 4 + i * (bw + gap);
+      if (i == propBandIndex) {
+        tft.fillRoundRect(bx, by, bw, bh, 3, TFT_CYAN);
+        tft.drawRoundRect(bx, by, bw, bh, 3, TFT_WHITE);
+        tft.setTextColor(TFT_BLACK);
+      } else {
+        tft.fillRoundRect(bx, by, bw, bh, 3, 0x1082);
+        tft.drawRoundRect(bx, by, bw, bh, 3, 0x4208);
+        tft.setTextColor(TFT_LIGHTGREY);
+      }
+      const uint8_t *clb = vlwFontCached(ROBOTO_FONT12_FILE);
+      if (clb) tft.loadFont(clb);
+      else tft.setTextSize(1);
+      tft.setTextDatum(MC_DATUM);
+      tft.drawString(PROP_MAP_BANDS[i], bx + bw / 2, by + bh / 2);
+      if (clb) tft.unloadFont();
+      tft.setTextDatum(TL_DATUM);
+    }
+  }
+
+  // Pasek pod przyciskami - status/podpowiedz
+  const uint16_t bg = uiStyleClassic() ? TFT_BLACK : UI_COL_BG;
+  tft.fillRect(0, 282, 480, 12, bg);
   tft.setTextSize(1);
   tft.setTextColor(TFT_DARKGREY);
-  tft.setCursor(10, 190);
-  tft.print("UPDATED");
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_LIGHTGREY);
-  tft.setCursor(10, 202);
-  tft.print(updatedText);
-
-  if (!propagationData.valid) {
-    tft.setTextSize(1);
-    tft.setTextColor(TFT_RED);
-    tft.setCursor(10, 176);
-    String err = propagationData.lastError.length() ? propagationData.lastError : tr(TR_NO_DATA);
-    tft.print(sanitizePolishToAscii(String(tr(TR_ERROR_PREFIX))));
-    tft.print(err);
+  tft.setCursor(10, 284);
+  if (propMapFetching) {
+    tft.print("LADOWANIE MAPY...");
+  } else if (strlen(propMapLastError)) {
+    tft.print("BLAD: ");
+    tft.fillRect(46, 284, 400, 8, bg);
+    tft.setCursor(46, 284);
+    tft.print(propMapLastError);
+  } else if (propMapReady) {
+    tft.print("UTC ");
+    if (propMapUtcHour >= 0) tft.print(propMapUtcHour);
+    tft.print("  •  dotknij pasmo / region");
+  } else {
+    tft.print("wybierz pasmo / region");
   }
+  tft.setTextSize(1);
 }
 
 void updateScreen3Data() {
@@ -11473,6 +15062,21 @@ void updateScreen3Data() {
 void drawSunSpots() {
   // ekran czysci drawScreen (wspolny styl ISS)
 
+  // Przy wejsciu na ekran - zainicjuj pobieranie mapy propagacji (jesli trzeba).
+  // Wazne: ustaw tez propMapFetchReq - task tla (propMapFetchBgTask) czeka
+  // wlasnie na ta flage; bez niej mapa wisialaby na "LADOWANIE..." bez konca.
+  // Cooldown PROP_MAP_RETRY_MS po bledzie zapobiega natychmiastowemu restartowi
+  // fetcha w petli (drawSunSpots -> drawScreen -> drawSunSpots) i migotaniu ekranu.
+  // (propMapModeLoaded != propMapMode = bufor ma mape innego trybu, wiec tez
+  // trzeba pobrac wlasciwa - sam propMapReady moglby tu zostac true ze starej.)
+  if ((!propMapReady || propMapModeLoaded != propMapMode) && !propMapFetching &&
+      (long)(millis() - propMapLastFailAtMs) >= (long)PROP_MAP_RETRY_MS) {
+    propMapFetching = true;
+    if (propMapFetchTaskHandle != nullptr) {
+      propMapFetchReq = true;
+    }
+  }
+
 
 
 
@@ -11494,7 +15098,33 @@ void drawSunSpots() {
 
   drawSunSpotsBody();
 
+  // Przełącznik trybu [HF] [VHF/UHF] w prawym górnym rogu nagłówka (nad mapą,
+  // między tytułem a ikonami baterii/WiFi). Rysowany po uiHeader, więc nadpisuje
+  // jego tło. Widoczny w obu trybach - umożliwia przełączenie HF<->VHF/UHF.
+  {
+    const bool classic = uiStyleClassic();
+    const int hei = 18;
+    const int heiY = 6;
+    const int hx0 = 294;   // przed baterią (x=408), koniec: 294+34+2+68=398
+    int hx = hx0;
+    for (int i = 0; i < 2; i++) {
+      bool on = (propMapMode == i);
+      int w = (i == 0) ? 34 : 68;
+      uint16_t bgc = on ? (classic ? TFT_BLACK : UI_COL_ACCENT) : (classic ? 0xE080 : 0x2104);
+      uint16_t fgc = on ? (classic ? TFT_RADIO_ORANGE : TFT_WHITE) : (classic ? TFT_BLACK : 0xC618);
+      tft.fillRoundRect(hx, heiY, w, hei, 4, bgc);
+      tft.drawRoundRect(hx, heiY, w, hei, 4, classic ? 0xB000 : 0xC618);
+      tft.setTextColor(fgc, bgc);
+      tft.setTextSize(1);
+      tft.setTextDatum(MC_DATUM);
+      tft.drawString(i == 0 ? "HF" : "VHF/UHF", hx + w / 2, heiY + hei / 2, 1);
+      tft.setTextDatum(TL_DATUM);
+      hx += w + 2;
+    }
+  }
+
   // StrzaĹ‚ki nawigacyjne - duĹĽe, blisko krawÄ™dzi (takie same na wszystkich ekranach)
+  drawSwitchScreenFooter();
   tft.setTextSize(1);
 }
 
@@ -11542,33 +15172,42 @@ void drawBandInfoBody() {
   const int bodyBottom = 280;
   tft.fillRect(0, bodyTop, 480, bodyBottom - bodyTop, TFT_BLACK);
 
-  // === GĂ“RNA SEKCJA - INDEKSY SĹONECZNE (3 kolumny) ===
-  int yPos = bodyTop + 5;
-  int lineHeight = 22;
+  // Ladne czcionki Inter (VLW z LittleFS) - duze cyfry/litery indeksow slonecznych.
+  const uint8_t *vlw20 = vlwFontCached(ROBOTO_FONT20_FILE);
+  const uint8_t *vlw12 = vlwFontCached(ROBOTO_FONT12_FILE);
 
-  // Pierwsza linia: SFI | A-idx | MUF (w ramce)
-  tft.setTextSize(2);
+  // === GĂ“RNA SEKCJA - INDEKSY SĹONECZNE (3 kolumny) ===
+  int yPos = bodyTop + 8;
+  int lineHeight = 30;
+
+  if (vlw20) tft.loadFont(vlw20);
+  else tft.setTextSize(2);
 
   // SFI
   tft.setTextColor(TFT_CYAN);
   tft.setCursor(10, yPos);
   tft.print("SFI:");
   tft.setTextColor(TFT_WHITE);
+  tft.setCursor(90, yPos);
   tft.print(propagationData.sfi.length() ? propagationData.sfi : "--");
 
-  // A-idx (Ĺ›rodek)
+  // A-idx (srodek)
   tft.setTextColor(TFT_CYAN);
-  tft.setCursor(130, yPos);
-  tft.print("A-idx:");
+  tft.setCursor(180, yPos);
+  tft.print("A:");
   tft.setTextColor(TFT_WHITE);
+  tft.setCursor(280, yPos);
   tft.print(propagationData.aindex.length() ? propagationData.aindex : "--");
 
-  // MUF w niebieskiej ramce z ĹĽĂłĹ‚tym tekstem
-  tft.fillRect(280, yPos - 2, 145, 22, TFT_BLUE);
+  // MUF w niebieskiej ramce z zoltym tekstem (prawa strona)
+  tft.fillRect(290, yPos - 6, 180, 26, TFT_BLUE);
   tft.setTextColor(TFT_YELLOW);
-  tft.setCursor(290, yPos);
-  String mufText = propagationData.muf.length() ? propagationData.muf : "--";
-  tft.print("MUF:" + mufText + "MHz");
+  tft.setCursor(298, yPos);
+  tft.print("MUF:");
+  tft.setTextColor(TFT_WHITE);
+  tft.setCursor(360, yPos);
+  tft.print(propagationData.muf.length() ? propagationData.muf : "--");
+  tft.print("MHz");
 
   // Druga linia: SSN | K-idx | X-Ray (w ramce)
   yPos += lineHeight;
@@ -11578,31 +15217,39 @@ void drawBandInfoBody() {
   tft.setCursor(10, yPos);
   tft.print("SSN:");
   tft.setTextColor(TFT_WHITE);
+  tft.setCursor(90, yPos);
   tft.print(propagationData.ssn.length() ? propagationData.ssn : "--");
 
-  // K-idx (Ĺ›rodek)
+  // K-idx (srodek)
   tft.setTextColor(TFT_CYAN);
-  tft.setCursor(130, yPos);
-  tft.print("K-idx:");
+  tft.setCursor(180, yPos);
+  tft.print("K:");
   tft.setTextColor(TFT_WHITE);
+  tft.setCursor(280, yPos);
   tft.print(propagationData.kindex.length() ? propagationData.kindex : "--");
 
-  // X-Ray w niebieskiej ramce z ĹĽĂłĹ‚tym tekstem
-  tft.fillRect(280, yPos - 2, 100, 22, TFT_BLUE);
+  // X-Ray w niebieskiej ramce z zoltym tekstem (prawa strona)
+  tft.fillRect(290, yPos - 6, 180, 26, TFT_BLUE);
   tft.setTextColor(TFT_YELLOW);
-  tft.setCursor(290, yPos);
-  String xrayText = propagationData.xray.length() ? propagationData.xray : "--";
-  tft.print("X-Ray:" + xrayText);
+  tft.setCursor(298, yPos);
+  tft.print("X:");
+  tft.setTextColor(TFT_WHITE);
+  tft.setCursor(360, yPos);
+  tft.print(propagationData.xray.length() ? propagationData.xray : "--");
+
+  if (vlw20) tft.unloadFont();
+  else tft.setTextSize(1);
 
   // === ĹšRODKOWA SEKCJA - TABELA PASMA (lewa strona) ===
-  yPos += lineHeight + 10;
+  yPos += lineHeight + 4;
   int tableTop = yPos;
 
   // Ramka wokĂłĹ‚ tabeli
   tft.drawRoundRect(10, tableTop - 5, 260, 140, 5, TFT_DARKGREY);
 
   // NagĹ‚Ăłwki tabeli
-  tft.setTextSize(2);
+  if (vlw12) tft.loadFont(vlw12);
+  else tft.setTextSize(2);
   tft.setTextColor(TFT_YELLOW);
   tft.setCursor(15, yPos);
   tft.print("HF BAND");
@@ -11612,18 +15259,19 @@ void drawBandInfoBody() {
   tft.setCursor(175, yPos);
   tft.print("NIGHT");
   tft.drawFastHLine(12, yPos + 16, 256, TFT_DARKGREY);
+  if (vlw12) tft.unloadFont();
 
-  yPos += 22;
+  yPos += 24;
 
   // Wiersze tabeli (4 pasma)
   int rowHeight = 30;
+  if (vlw20) tft.loadFont(vlw20);
+  else tft.setTextSize(2);
   for (int i = 0; i < 4; i++) {
     // PodĹ›wietlenie co drugi wiersz (w ramce)
     if (i % 2 == 0) {
-      tft.fillRect(12, yPos - 2, 256, rowHeight - 2, 0x1082); // Ciemnoszary
+      tft.fillRect(12, yPos - 4, 256, rowHeight - 2, 0x1082); // Ciemnoszary
     }
-
-    tft.setTextSize(2);
 
     // BAND label
     tft.setTextColor(TFT_WHITE);
@@ -11652,7 +15300,8 @@ void drawBandInfoBody() {
   int iconSize = 50; // ZakĹ‚adamy rozmiar ikony 50x50
 
   // S/N - wyĹ›rodkowane nad ikonÄ…
-  tft.setTextSize(2);
+  if (vlw20) tft.loadFont(vlw20);
+  else tft.setTextSize(2);
   tft.setTextColor(TFT_CYAN);
   String snText = "S/N:";
   String snVal = "S1-S2";
@@ -11673,6 +15322,8 @@ void drawBandInfoBody() {
   tft.print(auroraText);
   tft.setTextColor(TFT_WHITE);
   tft.print(auroraVal);
+  if (vlw20) tft.unloadFont();
+  else tft.setTextSize(1);
 
   // === IKONA PROPAGACJI (sĹ‚oĹ„ce/chmura) ===
   int kIndexVal = propagationData.kindex.toInt();
@@ -11700,21 +15351,22 @@ void drawBandInfoBody() {
     tft.setTextDatum(TL_DATUM);
   }
 
-  // === DOLNA SEKCJA - INFO O ZAMKNIÄTYCH PASMACH ===
-  yPos = tableTop + 145; // Pod tabelÄ…
-  tft.setTextSize(1);
+  // === DOLNA SEKCJA - INFO O ZAMKNIETYCH PASMACH ===
+  yPos = tableTop + 145; // Pod tabela
+  if (vlw12) tft.loadFont(vlw12);
+  else tft.setTextSize(1);
   tft.setTextColor(TFT_RED);
   tft.setCursor(10, yPos);
-  tft.print("Very High Band Closed");
+  tft.print("VHF Band Closed");
   tft.setCursor(155, yPos);
   tft.print("Es Europe Band Closed");
 
-  yPos += 14;
+  yPos += 16;
   tft.setCursor(10, yPos);
   tft.print("Es Asia Band Closed");
   tft.setCursor(155, yPos);
   tft.print("Es Afr Band Closed");
-
+  if (vlw12) tft.unloadFont();
   // === STATUS BĹÄDU ===
   if (!propagationData.valid) {
     tft.setTextSize(1);
@@ -11768,6 +15420,9 @@ void drawBandInfo() {
 bool fetchWeatherForecast(double lat, double lon);
 
 bool fetchWeatherData() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   if (WiFi.status() != WL_CONNECTED) {
     weatherData.lastError = "WiFi offline";
     weatherData.valid = false;
@@ -11779,6 +15434,9 @@ bool fetchWeatherData() {
     return false;
   }
 
+  // openweathermap.org odpowiada tez na plain HTTP (bez TLS). Uzywamy HTTP,
+  // zeby nie zuzywac ~40 KB DRAM na kontekst mbedTLS - dzieki temu pogoda
+  // dziala nawet przy niskim wolnym RAM (~29 KB), zamiast HTTP -1 po czasie.
   double lat = 0.0;
   double lon = 0.0;
   if (userLatLonValid) {
@@ -11792,29 +15450,25 @@ bool fetchWeatherData() {
     return false;
   }
 
-  // Reset prognoz przed nowym pobraniem
-  weatherData.forecast3hValid = false;
-  weatherData.forecastNextDayValid = false;
-  for (uint8_t i = 0; i < WeatherData::DETAIL_COLS; i++) {
-    weatherData.detailValid[i] = false;
-  }
+  // UWAGA: nie czyscimy tutaj forecast3hValid/forecastNextDayValid -
+  // gdy nowa prognoza nie dojdzie (HTTP -1, niski heap), ekran ma pokazywac
+  // ostatnie udane dane zamiast "brak danych". Flagi sa nadpisywane dopiero
+  // w fetchWeatherForecast() po udanym pobraniu.
 
   {
     // Zakres { } jest celowy: HTTPClient tego pierwszego (podstawowego)
     // zapytania musi zostaÄ‡ w peĹ‚ni zniszczony ZANIM wywoĹ‚amy
     // fetchWeatherForecast()/fetchAirPollutionData() poniĹĽej.
-    // WiFiClientSecure jest static - reuse zamiast nowy za kazdym razem,
-    // zeby nie wyczerpywac pamieci ESP32 TLS kontekstami (~20KB kazdy).
-    WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
-    client.setInsecure();
+    // WiFiClient (plain HTTP) nie alokuje kontekstu TLS.
+    WiFiClient client;
 
     String langParam = tftLangToCode(tftLanguage);
-    String url = "https://api.openweathermap.org/data/2.5/weather?lat=" +
+    String url = "http://api.openweathermap.org/data/2.5/weather?lat=" +
                  String(lat, 4) + "&lon=" + String(lon, 4) +
                  "&appid=" + weatherApiKey + "&units=metric&lang=" + langParam;
 
     HTTPClient http;
-    http.setTimeout(10000);
+    http.setTimeout(8000);
     if (!http.begin(client, url)) {
       weatherData.lastError = "HTTP begin failed";
       weatherData.valid = false;
@@ -11908,20 +15562,24 @@ bool fetchWeatherData() {
 }
 
 bool fetchWeatherForecast(double lat, double lon) {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   if (WiFi.status() != WL_CONNECTED || weatherApiKey.length() == 0) {
     return false;
   }
 
-  WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
-  client.setInsecure();
+  // Plain HTTP (openweathermap.org obsluguje http://) - bez alokacji mbedTLS.
+  // JSON doc 16 KB dziala, wiec nie potrzebujemy guarda 65 KB jak z TLS.
+  WiFiClient client;
 
   String langParam = tftLangToCode(tftLanguage);
-  String url = "https://api.openweathermap.org/data/2.5/forecast?lat=" +
+  String url = "http://api.openweathermap.org/data/2.5/forecast?lat=" +
                String(lat, 4) + "&lon=" + String(lon, 4) +
                "&appid=" + weatherApiKey + "&units=metric&lang=" + langParam + "&cnt=40";
 
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   if (!http.begin(client, url)) {
     return false;
   }
@@ -12145,20 +15803,23 @@ bool fetchWeatherForecast(double lat, double lon) {
 }
 
 bool fetchAirPollutionData(double lat, double lon) {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   if (WiFi.status() != WL_CONNECTED || weatherApiKey.length() == 0) {
     Serial.println("[AIR] No WiFi or API key");
     return false;
   }
 
-  WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
-  client.setInsecure();
+  // Plain HTTP - bez TLS, wiec bez alokacji mbedTLS (~40 KB DRAM).
+  WiFiClient client;
 
-  String url = "https://api.openweathermap.org/data/2.5/air_pollution?lat=" +
+  String url = "http://api.openweathermap.org/data/2.5/air_pollution?lat=" +
                String(lat, 4) + "&lon=" + String(lon, 4) +
                "&appid=" + weatherApiKey;
 
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   if (!http.begin(client, url)) {
     return false;
   }
@@ -12448,6 +16109,9 @@ void drawWeatherIcon(int x, int y, int weatherId, String desc) {
 }
 
 // GĹ‚Ăłwna funkcja ciaĹ‚a ekranu pogodowego
+static uint16_t mix565(uint16_t a, uint16_t b, int t);
+static int getAqiIndex(float pm25);
+
 void drawWeatherBody() {
   const int bodyTop = 32;
   const int bodyBottom = 220;
@@ -12455,105 +16119,127 @@ void drawWeatherBody() {
   // Czyszczenie obszaru roboczego
   tft.fillRect(0, bodyTop, 480, bodyBottom - bodyTop, TFT_BLACK);
 
+  const uint8_t *vlw24 = vlwFontCached(ROBOTO_FONT24_FILE);
+  const uint8_t *vlw20 = vlwFontCached(ROBOTO_FONT20_FILE);
+  const uint8_t *vlw12 = vlwFontCached(ROBOTO_FONT12_FILE);
+
   if (!weatherData.valid) {
     tft.setTextColor(TFT_RED);
-    tft.setTextSize(2);
-    tft.setCursor(50, 110);
-    tft.print("WAITING FOR DATA...");
+    if (vlw20) {
+      tft.loadFont(vlw20);
+      tft.setCursor((480 - tft.textWidth("WAITING FOR DATA...")) / 2, 110);
+      tft.print("WAITING FOR DATA...");
+      tft.unloadFont();
+    } else {
+      tft.setTextSize(2);
+      tft.setCursor(50, 110);
+      tft.print("WAITING FOR DATA...");
+    }
     return;
   }
 
   // 1. IKONA I OPIS (Prawa strona) - dostosowane do 480px
   drawWeatherIcon(400, 70, weatherData.weatherId, weatherData.description);
 
-  // Opis pogody z polskimi znakami, czcionka VLW 20px
-  bool fontLoaded = false;
-  int descY = 105;
-  int descX = 400; // PrzesuniÄ™te bardziej w prawo dla 480px
-  const uint8_t *vlw12 = vlwFontCached(ROBOTO_FONT12_FILE);
+  // Opis pogody (pod ikona) - Inter-Regular12
   if (vlw12) {
     tft.loadFont(vlw12);
-    fontLoaded = true;
     tft.setTextColor(TFT_LIGHTGREY);
     tft.setTextDatum(MC_DATUM);
-    tft.drawString(foldToAscii(weatherData.description), descX, descY);
-    tft.setCursor(20, 120);
-    tft.print(tr(TR_HUMIDITY));  // Font VLW obsĹ‚uguje polskie znaki
-    tft.setCursor(20, 144);
-    tft.print(tr(TR_PRESSURE));
-    tft.setCursor(20, 168);
-    tft.print(tr(TR_WIND));
+    tft.drawString(foldToAscii(weatherData.description), 400, 110);
+    tft.setTextDatum(TL_DATUM);
     tft.unloadFont();
   } else {
     tft.setTextSize(1);
     tft.setTextColor(TFT_LIGHTGREY);
     String descAscii = foldToAscii(weatherData.description);
-    int fallbackX = descX - (descAscii.length() * 3);
-    tft.setCursor(fallbackX, descY);
+    int fallbackX = 400 - (descAscii.length() * 3);
+    tft.setCursor(fallbackX, 105);
     tft.print(descAscii);
+  }
+
+  // 2. TEMPERATURA (Lewa strona) - Inter-Regular24, z ikona w centrum
+  int tempY = 72;
+  if (vlw20) {
+    tft.loadFont(vlw20);
+    tft.setTextColor(TFT_DARKGREY);
+    tft.setCursor(20, 40);
+    tft.print(foldToAscii(String(tr(TR_TEMPERATURE))));
+    tft.unloadFont();
+    tft.loadFont(vlw24);
+    tft.setTextColor(TFT_CYAN);
+    tft.setCursor(20, tempY);
+    tft.print(String(weatherData.tempC, 1));
+    tft.setTextColor(TFT_LIGHTGREY);
+    tft.print(" C");
+    tft.unloadFont();
+  } else {
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_DARKGREY);
+    tft.setCursor(20, 45);
+    tft.print(sanitizePolishToAscii(String(tr(TR_TEMPERATURE))));
+    tft.setTextSize(6);
+    tft.setTextColor(TFT_CYAN);
+    tft.setCursor(20, 70);
+    tft.print(String(weatherData.tempC, 1));
+    tft.setTextSize(3);
+    tft.print(" C");
+  }
+
+  // 3. PARAMETRY SZCZEGĂ“ĹOWE - Inter-Regular12 etykiety / Inter-Regular20 wartosci
+  int startY = 118;
+  int valueX = 180;
+  int labX = 12;
+
+  if (vlw12) {
+    tft.loadFont(vlw12);
+    // Etykiety: w kolumnie lewej, dopasowane szerokosc
+    tft.setTextColor(TFT_YELLOW);
+    tft.setCursor(labX, startY);
+    tft.print(foldToAscii(String(tr(TR_HUMIDITY))));
+    tft.setCursor(labX, startY + 30);
+    tft.print(foldToAscii(String(tr(TR_PRESSURE))));
+    tft.setCursor(labX, startY + 60);
+    tft.print(foldToAscii(String(tr(TR_WIND))));
+    tft.setCursor(labX, startY + 90);
+    tft.print("PM2.5");
+    tft.setCursor(labX, startY + 120);
+    tft.print("PM10");
+    tft.unloadFont();
+  } else {
     tft.setTextSize(1);
     tft.setTextColor(TFT_DARKGREY);
-    tft.setCursor(20, 120);
+    tft.setCursor(20, startY);
     tft.print(sanitizePolishToAscii(String(tr(TR_HUMIDITY))));
-    tft.setCursor(20, 145);
+    tft.setCursor(20, startY + 30);
     tft.print(sanitizePolishToAscii(String(tr(TR_PRESSURE))));
-    tft.setCursor(20, 170);
+    tft.setCursor(20, startY + 60);
     tft.print(sanitizePolishToAscii(String(tr(TR_WIND))));
   }
 
-  // 2. TEMPERATURA (Lewa strona) - wiÄ™ksza dla 480px
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_DARKGREY);
-  tft.setCursor(20, 45);
-  tft.print(sanitizePolishToAscii(String(tr(TR_TEMPERATURE))));
+  if (vlw20) {
+    tft.loadFont(vlw20);
+    tft.setTextColor(TFT_WHITE);
+    tft.setCursor(valueX, startY);
+    tft.print(String(weatherData.humidity) + "%");
+    tft.setCursor(valueX, startY + 30);
+    tft.print(String(weatherData.pressure) + " hPa");
+    tft.setTextColor(getWindColor(weatherData.windMs));
+    tft.setCursor(valueX, startY + 60);
+    tft.print(String(weatherData.windMs, 1) + " m/s");
+    tft.unloadFont();
+  } else {
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_WHITE);
+    tft.setCursor(valueX, startY);
+    tft.print(String(weatherData.humidity) + "%");
+    tft.setCursor(valueX, startY + 30);
+    tft.print(String(weatherData.pressure) + " hPa");
+    tft.setTextColor(getWindColor(weatherData.windMs));
+    tft.setCursor(valueX, startY + 60);
+    tft.print(String(weatherData.windMs, 1) + " m/s");
 
-  tft.setTextSize(6); // WiÄ™ksza temperatura
-  tft.setTextColor(TFT_CYAN);
-  tft.setCursor(20, 70);
-  tft.print(String(weatherData.tempC, 1));
-  tft.setTextSize(3);
-  tft.print(" C");
-
-  // 3. PARAMETRY SZCZEGĂ“ĹOWE - dostosowane do 480px
-  int startY = 120;
-  int valueX = 180; // WiÄ™cej miejsca na wartoĹ›ci
-  
-  // WILGOTNOĹšÄ†
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_WHITE);
-  tft.setCursor(valueX, startY);
-  tft.print(String(weatherData.humidity) + "%");
-
-  // CIĹšNIENIE
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_WHITE);
-  tft.setCursor(valueX, startY + 30);
-  tft.print(String(weatherData.pressure) + " hPa");
-
-  // WIATR
-  tft.setTextSize(2);
-  tft.setTextColor(getWindColor(weatherData.windMs));
-  tft.setCursor(valueX, startY + 60);
-  tft.print(String(weatherData.windMs, 1) + " m/s");
-
-  // PM2.5 i PM10 - lepsze rozmieszczenie dla 480px (przesuniÄ™te bardziej w prawo)
-  tft.setTextSize(2);
-  
-  // PM2.5
-  tft.setTextColor(TFT_WHITE);
-  tft.setCursor(300, startY);
-  tft.print("PM2.5: ");
-  uint16_t pm25Color = getPM25Color(weatherData.pm25);
-  tft.setTextColor(pm25Color);
-  tft.print(String(weatherData.pm25, 1));
-  
-  // PM10
-  tft.setTextColor(TFT_WHITE);
-  tft.setCursor(300, startY + 30);
-  tft.print("PM10: ");
-  uint16_t pm10Color = getPM10Color(weatherData.pm10);
-  tft.setTextColor(pm10Color);
-  tft.print(String(weatherData.pm10, 1));
+    }
 
 }
 
@@ -12630,12 +16316,12 @@ void drawWeatherDetailPage() {
   String headers[WeatherData::DETAIL_COLS];
   buildWeatherDetailHeaders(headers);
 
-  const int yHeader = 38;
-  const int yTemp = 78;
-  const int yNight = 98;
-  const int yHum = 121;
-  const int yWind = 152;
-  const int yIcon = 192;
+  const int yHeader = 40;
+  const int yTemp = 82;
+  const int yNight = 106;
+  const int yHum = 128;
+  const int yWind = 144;
+  const int yIcon = 196;
 
   tft.fillRect(bodyLeft, bodyTop + 2, bodyRight - bodyLeft + 1, 31, TFT_TABLE_ALT_ROW_COLOR);
 
@@ -12644,29 +16330,70 @@ void drawWeatherDetailPage() {
     tft.drawFastVLine(vx, bodyTop + 2, bodyBottom - bodyTop - 4, TFT_DARKGREY);
   }
 
+  const uint8_t *vlw20 = vlwFontCached(ROBOTO_FONT20_FILE);
+  const uint8_t *vlw12 = vlwFontCached(ROBOTO_FONT12_FILE);
+
   for (int i = 0; i < colCount; i++) {
     int colX = bodyLeft + i * colW;
     int cx = colX + (colW / 2);
 
-    String hdr = sanitizePolishToAscii(headers[i]);
-    tft.setTextSize(2);
-    int hdrW = hdr.length() * 12;
-    tft.setTextColor(TFT_LIGHTGREY);
-    tft.setCursor(cx - hdrW / 2, yHeader);
-    tft.print(hdr);
-
-    tft.setTextSize(1);
+    // Naglowek kolumny - Inter-Regular12, wysrodkowany
+    String hdr = foldToAscii(headers[i]);
+    if (vlw12) {
+      tft.loadFont(vlw12);
+      tft.setTextColor(TFT_LIGHTGREY);
+      tft.setCursor(cx - tft.textWidth(hdr) / 2, yHeader);
+      tft.print(hdr);
+      tft.unloadFont();
+    } else {
+      tft.setTextSize(2);
+      tft.setTextColor(TFT_LIGHTGREY);
+      tft.setCursor(cx - ((int)hdr.length() * 6), yHeader);
+      tft.print(hdr);
+    }
 
     if (!weatherData.detailValid[i]) {
       tft.setTextColor(TFT_DARKGREY);
-      tft.setCursor(cx - 6, yTemp);
-      tft.print("--");
-      tft.setCursor(cx - 6, yNight);
-      tft.print("--");
-      tft.setCursor(cx - 6, yHum);
-      tft.print("--");
-      tft.setCursor(cx - 6, yWind);
-      tft.print("--");
+      if (vlw20) {
+        tft.loadFont(vlw20);
+        tft.setCursor(cx - tft.textWidth("--") / 2, yTemp);
+        tft.print("--");
+        tft.unloadFont();
+      } else {
+        tft.setTextSize(1);
+        tft.setCursor(cx - 6, yTemp);
+        tft.print("--");
+      }
+      if (vlw12) {
+        tft.loadFont(vlw12);
+        tft.setCursor(cx - tft.textWidth("--") / 2, yNight);
+        tft.print("--");
+        tft.unloadFont();
+      } else {
+        tft.setTextSize(1);
+        tft.setCursor(cx - 6, yNight);
+        tft.print("--");
+      }
+      if (vlw20) {
+        tft.loadFont(vlw20);
+        tft.setCursor(cx - tft.textWidth("--") / 2, yHum);
+        tft.print("--");
+        tft.unloadFont();
+      } else {
+        tft.setTextSize(1);
+        tft.setCursor(cx - 6, yHum);
+        tft.print("--");
+      }
+      if (vlw12) {
+        tft.loadFont(vlw12);
+        tft.setCursor(cx - tft.textWidth("--") / 2, yWind);
+        tft.print("--");
+        tft.unloadFont();
+      } else {
+        tft.setTextSize(1);
+        tft.setCursor(cx - 6, yWind);
+        tft.print("--");
+      }
       continue;
     }
 
@@ -12674,79 +16401,167 @@ void drawWeatherDetailPage() {
     String humText = String(weatherData.detailHumidity[i]) + "%";
     String windText = String(weatherData.detailWindMs[i], 1) + "m/s";
 
-    tft.setTextSize(2);
-    tft.setTextColor(TFT_CYAN);
-    int tempX = cx - ((int)tempText.length() * 6);
-    tft.setCursor(tempX, yTemp);
-    tft.print(tempText);
-    tft.drawCircle(tempX + ((int)tempText.length() * 12) + 3, yTemp + 3, 2, TFT_CYAN);
-
-    tft.setTextSize(1);
-    tft.setTextColor(TFT_LIGHTGREY);
-    String nightText = "--";
-    if (i >= 2 && i <= 3 && weatherData.nightTempValid[i - 2]) {
-      nightText = String(weatherData.nightTempC[i - 2], 1) + "C";
+    // Temperatura - Inter-Regular20 cyan + kropka stopnia
+    if (vlw20) {
+      tft.loadFont(vlw20);
+      tft.setTextColor(TFT_CYAN);
+      int tempX = cx - (tft.textWidth(tempText) + 8) / 2;
+      tft.setCursor(tempX, yTemp);
+      tft.print(tempText);
+      tft.drawCircle(tempX + tft.textWidth(tempText) + 4, yTemp + 3, 2, TFT_CYAN);
+      tft.unloadFont();
+    } else {
+      tft.setTextSize(2);
+      tft.setTextColor(TFT_CYAN);
+      int tempX = cx - ((int)tempText.length() * 6);
+      tft.setCursor(tempX, yTemp);
+      tft.print(tempText);
+      tft.drawCircle(tempX + ((int)tempText.length() * 12) + 3, yTemp + 3, 2, TFT_CYAN);
     }
-    tft.setCursor(cx - ((int)nightText.length() * 3), yNight);
-    tft.print(nightText);
 
-    tft.setTextSize(2);
-    tft.setTextColor(TFT_WHITE);
-    tft.setCursor(cx - ((int)humText.length() * 6), yHum);
-    tft.print(humText);
+    // Nocna temperatura - Inter-Regular12
+    if (vlw12) {
+      tft.loadFont(vlw12);
+      tft.setTextColor(TFT_LIGHTGREY);
+      String nightText = "--";
+      if (i >= 2 && i <= 3 && weatherData.nightTempValid[i - 2]) {
+        nightText = String(weatherData.nightTempC[i - 2], 1) + "C";
+      }
+      tft.setCursor(cx - tft.textWidth(nightText) / 2, yNight);
+      tft.print(nightText);
+      tft.unloadFont();
+    } else {
+      tft.setTextSize(1);
+      tft.setTextColor(TFT_LIGHTGREY);
+      String nightText = "--";
+      if (i >= 2 && i <= 3 && weatherData.nightTempValid[i - 2]) {
+        nightText = String(weatherData.nightTempC[i - 2], 1) + "C";
+      }
+      tft.setCursor(cx - ((int)nightText.length() * 3), yNight);
+      tft.print(nightText);
+    }
 
-    tft.setTextSize(1);
-    tft.setTextColor(getWindColor(weatherData.detailWindMs[i]));
-    tft.setCursor(cx - ((int)windText.length() * 3), yWind);
-    tft.print(windText);
+    // Wilgotnosc - Inter-Regular20 biala
+    if (vlw20) {
+      tft.loadFont(vlw20);
+      tft.setTextColor(TFT_WHITE);
+      tft.setCursor(cx - tft.textWidth(humText) / 2, yHum);
+      tft.print(humText);
+      tft.unloadFont();
+    } else {
+      tft.setTextSize(2);
+      tft.setTextColor(TFT_WHITE);
+      tft.setCursor(cx - ((int)humText.length() * 6), yHum);
+      tft.print(humText);
+    }
+
+    // Wiatr - Inter-Regular12 kolorowy
+    if (vlw12) {
+      tft.loadFont(vlw12);
+      tft.setTextColor(getWindColor(weatherData.detailWindMs[i]));
+      tft.setCursor(cx - tft.textWidth(windText) / 2, yWind);
+      tft.print(windText);
+      tft.unloadFont();
+    } else {
+      tft.setTextSize(1);
+      tft.setTextColor(getWindColor(weatherData.detailWindMs[i]));
+      tft.setCursor(cx - ((int)windText.length() * 3), yWind);
+      tft.print(windText);
+    }
 
     drawWeatherDetailIconCell(cx, yIcon, weatherData.detailWeatherId[i], weatherData.detailIconCode[i]);
   }
 }
 
+// Liniowa interpolacja koloru RGB565 (do paska skali AQI). t w 0..255.
+static uint16_t mix565(uint16_t a, uint16_t b, int t) {
+  int ar = (a >> 11) & 0x1F, ag = (a >> 5) & 0x3F, ab = a & 0x1F;
+  int br = (b >> 11) & 0x1F, bg = (b >> 5) & 0x3F, bb = b & 0x1F;
+  int r = ar + ((br - ar) * t >> 8);
+  int g = ag + ((bg - ag) * t >> 8);
+  int bl = ab + ((bb - ab) * t >> 8);
+  return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+// Uproszczony indeks AQI na podstawie PM2.5 (liniowa mapa 0..200).
+static int getAqiIndex(float pm25) {
+  if (pm25 <= 12)
+    return (int)(pm25 / 12.0f * 50.0f + 0.5f);
+  if (pm25 <= 35)
+    return (int)(50.0f + (pm25 - 12) / 23.0f * 50.0f + 0.5f);
+  if (pm25 <= 55)
+    return (int)(100.0f + (pm25 - 35) / 20.0f * 50.0f + 0.5f);
+  if (pm25 <= 150)
+    return (int)(150.0f + (pm25 - 55) / 95.0f * 50.0f + 0.5f);
+  return 200;
+}
+
 static void drawWeatherFooterArea(ScreenType screenId) {
-  tft.fillRect(0, 220, 480, 20, TFT_BLACK);
+  tft.fillRect(0, 220, 480, 60, TFT_BLACK);
 
   if (isTableNavFooterVisible(screenId)) {
     drawSwitchScreenFooter();
     return;
   }
 
-  // WIZUALIZACJA JAKOĹšCI POWIETRZA (AQI) - nad napisem lokalizacji
-  if (weatherData.valid) {
-    const int barY = 222; // Pozycja paska AQI (nad tekstem lokalizacji)
-    const int barWidth = 100;
-    const int barHeight = 6;
-    const int barX = 240 - (barWidth / 2); // WyĹ›rodkowane
-
-    // Kolor na podstawie PM2.5 (gorsze zanieczyszczenie decyduje)
+  // Rysuj dopiero gdy PM faktycznie doszed³ z sieci (fetchAirPollutionData jest OSTATNIM
+  // z 3 zapytaÅ„ HTTPS) - inaczej pokazywa³y siÄ™ zera, a za chwilÄ™ prawdziwe wartoÅ›ci
+  // (wraÅ¼enie "wolnego Å‚adowania AQI"). DopĂłki brak PM: tylko tekst lokalizacji.
+  if (weatherData.valid && (weatherData.pm25 > 0.0f || weatherData.pm10 > 0.0f)) {
+    const int pm25v = (int)(weatherData.pm25 + 0.5f);
+    const int pm10v = (int)(weatherData.pm10 + 0.5f);
     uint16_t aqiColor = getPM25Color(weatherData.pm25);
-    String aqiLabel = "AQI: ";
-    if (weatherData.pm25 <= 12) aqiLabel += "DOBRA";
-    else if (weatherData.pm25 <= 35) aqiLabel += "UMIARK.";
-    else if (weatherData.pm25 <= 55) aqiLabel += "NIEZDROWA";
-    else aqiLabel += "SZKODLIWA";
+    String aqiLabel;
+    if (weatherData.pm25 <= 12) aqiLabel = "DOBRA";
+    else if (weatherData.pm25 <= 35) aqiLabel = "UMIARK.";
+    else if (weatherData.pm25 <= 55) aqiLabel = "NIEZDROWA";
+    else aqiLabel = "SZKODLIWA";
+    int aqiVal = getAqiIndex(weatherData.pm25);
 
-    // Rysuj pasek jakoĹ›ci powietrza
-    tft.fillRect(barX, barY, barWidth, barHeight, TFT_DARKGREY);
-    tft.fillRect(barX + 1, barY + 1, barWidth - 2, barHeight - 2, aqiColor);
-
-    // Etykieta AQI po lewej stronie paska
+    // Wiersz 1: PM2.5 / PM10 (wyzej)
     tft.setTextSize(1);
+    tft.setTextColor(getPM25Color(weatherData.pm25));
+    tft.setCursor(322, 222);
+    tft.print("PM2.5:" + String(pm25v));
+    tft.setTextColor(getPM10Color(weatherData.pm10));
+    tft.setCursor(410, 222);
+    tft.print("PM10:" + String(pm10v));
+
+    // Wiersz 2 (poniżej PM): cala linia AQI - kropka + "AQI" + wartosc + pasek
+    const int aqiTextY = 238;
+    const int aqiDotY = 240;
+    // Kolorowa kropka - wskaznik jakosci
+    tft.fillCircle(12, aqiDotY, 4, TFT_LIGHTGREY);
+    tft.fillCircle(12, aqiDotY, 3, aqiColor);
+
+    // "AQI" + wartosc + etykieta
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_LIGHTGREY);
+    tft.setCursor(22, aqiTextY);
+    tft.print("AQI");
     tft.setTextColor(TFT_WHITE);
-    tft.setCursor(5, barY);
+    tft.setCursor(48, aqiTextY);
+    tft.print(String(aqiVal));
+    tft.setTextColor(aqiColor);
+    tft.setCursor(76, aqiTextY);
     tft.print(aqiLabel);
 
-    // WartoĹ›ci PM2.5/PM10 po prawej stronie (przesuniÄ™te bardziej w prawo)
-    tft.setTextColor(getPM25Color(weatherData.pm25));
-    tft.setCursor(365, barY);
-    tft.print("PM2.5:" + String(weatherData.pm25, 0));
-    tft.setTextColor(getPM10Color(weatherData.pm10));
-    tft.setCursor(435, barY);
-    tft.print("PM10:" + String(weatherData.pm10, 0));
+    // Gradientowy pasek skali (zielony->zolty->pomarancz->czerwony) ze znacznikiem
+    const int bx = 148, by = aqiDotY, bw = 160, bh = 4;
+    for (int i = 0; i < bw; i++) {
+      float t = (float)i / (bw - 1);
+      uint16_t c;
+      if (t < 0.25f)      c = mix565(TFT_GREEN, TFT_YELLOW,    (int)(t / 0.25f * 255.0f));
+      else if (t < 0.5f)  c = mix565(TFT_YELLOW, TFT_ORANGE,   (int)((t - 0.25f) / 0.25f * 255.0f));
+      else if (t < 0.75f) c = mix565(TFT_ORANGE, TFT_RED,      (int)((t - 0.5f) / 0.25f * 255.0f));
+      else                c = mix565(TFT_RED, 0xF800,          (int)((t - 0.75f) / 0.25f * 255.0f));
+      tft.drawFastVLine(bx + i, by, bh, c);
+    }
+    float frac = (weatherData.pm25 < 0) ? 0.0f : (weatherData.pm25 > 200.0f ? 1.0f : weatherData.pm25 / 200.0f);
+    tft.drawFastVLine(bx + (int)(bw * frac), by - 2, bh + 3, TFT_WHITE);
   }
 
-  // Tekst lokalizacji (niĹĽej, y=230 zamiast 226 aby zrobiÄ‡ miejsce na AQI)
+  // Tekst lokalizacji (na dole stopki, nad strzalkami nawigacji)
   String cityLabel = weatherData.cityName;
   cityLabel.trim();
   if (cityLabel.length() == 0) {
@@ -12772,7 +16587,7 @@ static void drawWeatherFooterArea(ScreenType screenId) {
   if (footerX < 2) {
     footerX = 2;
   }
-  tft.setCursor(footerX, 230);
+  tft.setCursor(footerX, 258);
   tft.print(footerLabel);
 }
 
@@ -12837,7 +16652,15 @@ void drawWeatherForecast() {
   drawWeatherFooterArea(SCREEN_WEATHER_FORECAST);
 }
 
+// Matryca (wygaszacz): ok. 2.4 KB DRAM oszczedzone przez trzymanie kolumn w PSRAM.
+static void matrixEnsureDrops() {
+  if (drops != nullptr) return;
+  drops = (MatrixDrop *)heap_caps_malloc(sizeof(MatrixDrop) * numDrops, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (drops == nullptr) drops = (MatrixDrop *)malloc(sizeof(MatrixDrop) * numDrops);  // fallback DRAM
+}
+
 void setupMatrix() {
+  matrixEnsureDrops();
   for (int i = 0; i < numDrops; i++) {
     drops[i].x = i * MATRIX_COL_SPACING; // Rozstawienie kolumn
     resetMatrixDropRandom(i);
@@ -13449,8 +17272,9 @@ static void sysInfoUpdateDynamic(float currentTemp) {
   tft.setTextColor(SYS_COL_TEXT, SYS_COL_CARD);
   tft.setCursor(350, 122);
   if (conn) {
-    // Ten sam prog co paski w naglowku (rssiToBars) - "N/4" ulatwia korelacje.
-    snprintf(b, sizeof(b), "%d dBm %d/4", rssi, rssiToBars(rssi));
+    // Ta sama wygladzona liczba belek co paski w naglowku (getFilteredWifiBars)
+    // - "N/4" bez migania przy granicach progow, jak na ikonie.
+    snprintf(b, sizeof(b), "%d dBm %d/4", rssi, getFilteredWifiBars());
     tft.print(b);
   }
   else tft.print("---");
@@ -13492,6 +17316,10 @@ static void sysInfoUpdateDynamic(float currentTemp) {
   tft.setTextColor(SYS_COL_GREEN, SYS_COL_CARD);
   snprintf(b, sizeof(b), "[OK] Temp %.1f C", currentTemp);
   tft.print(b);
+
+  // Przejrzyste (konturowe) strzałki nawigacji - dorysowane po kazdym
+  // odswiezeniu paneli, zeby je nie zamazać.
+  drawNavArrowsOutline(navArrowColor());
 }
 
 void drawSystemInfo() {
@@ -13555,6 +17383,7 @@ static volatile bool uiPendingScreen7Redraw = false;
 static volatile bool uiPendingAnyScreenRedraw = false;
 static volatile uint8_t uiPendingAnyScreenId = SCREEN_HAM_CLOCK;
 static portMUX_TYPE uiPendingRedrawMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool issDynamicUiPending = false;  // fix54: loopTask zglasza odswiezenie ekranu ISS; rysuje UI_Task
 
 static void requestUiScreenRedraw(uint8_t pendingScreenId) {
   portENTER_CRITICAL(&uiPendingRedrawMux);
@@ -13612,14 +17441,10 @@ void updateScreen1() {
 
 void bootLogLine(const String &line) {
   Serial.println(line);
-#ifdef ENABLE_TFT_DISPLAY
-  if (tftInitialized) {
-    tftBootPrintLine(line);
-  }
-#endif
-  // Bez sztucznego opoznienia: kazde delay() to dodatkowa sekunda patrzenia
-  // na boot log, a skoki poboru pradu przy odczycie flasha powoduja wtedy
-  // widoczne przygaszenie podswietlenia (napiecie siada). Boot ma byc krotki.
+  // Bez rysowania na TFT: uzytkownik nie chce logow bootu na LCD, tylko
+  // czysty ekran powitalny. Tekst idzie wylacznie na serial (debug).
+  // Uwaga: tftBootPrintLine() jest teraz martwy (nie wywolywany) - celowo,
+  // zeby zadne "[BUILD]" itd. nie trafialo na ekran.
 }
 
 // ========== FUNKCJE POMOCNICZE ==========
@@ -13675,7 +17500,7 @@ static bool drawBmpFromFS(const String &filename, int16_t x, int16_t y) {
   // ikona pogodowa trafiajÄ…ca w "unknown.bmp" o zĹ‚ych wymiarach) mĂłgĹ‚
   // przepeĹ‚niÄ‡ stos i zawiesiÄ‡ urzÄ…dzenie (crash "StoreProhibited" pod
   // adresem 0x0 - dokĹ‚adnie to, co byĹ‚o widoczne w logu). Wszystkie
-  // obrazy uĹĽywane w tym projekcie (splash 480x320, ikony 50x50) mieszczÄ…
+  // obrazy uĹĽywane w tym projekcie (mapa 480x320, ikony 50x50) mieszczÄ…
   // siÄ™ duĹĽo poniĹĽej szerokoĹ›ci ekranu, wiÄ™c to bezpieczny, hojny limit.
   if (w == 0 || h == 0 || w > tft.width() || h > 1000) {
     Serial.printf("[BMP] Odrzucono plik o niewiarygodnych wymiarach: %ux%u (%s)\n", w, h, filename.c_str());
@@ -13694,10 +17519,14 @@ static bool drawBmpFromFS(const String &filename, int16_t x, int16_t y) {
   bmpFS.seek(seekOffset);
 
   uint16_t padding = (4 - ((w * 3) & 3)) & 3;
-  uint8_t lineBuffer[w * 3 + padding];
+  const size_t lineBytes = (size_t)w * 3 + padding;
+  uint8_t lineBuffer[480 * 3 + 3];   // staly bufor (limit w<=480 zweryfikowany wyzej)
 
   for (uint16_t row = 0; row < h; row++) {
-    bmpFS.read(lineBuffer, sizeof(lineBuffer));
+    if (bmpFS.read(lineBuffer, lineBytes) != (int)lineBytes) {
+      Serial.printf("[BMP] Koniec pliku przed koncem obrazu (%s)\n", filename.c_str());
+      break;   // uszkodzony plik - nie czytaj smieci
+    }
     uint8_t *bptr = lineBuffer;
     uint16_t *tptr = (uint16_t *)lineBuffer;
     for (uint16_t col = 0; col < w; col++) {
@@ -13707,6 +17536,7 @@ static bool drawBmpFromFS(const String &filename, int16_t x, int16_t y) {
       *tptr++ = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
     }
     tft.pushImage(x, y--, w, 1, (uint16_t *)lineBuffer);
+    if ((row & 3) == 3) yield();   // karm WDT przy duzych obrazach (np. tapeta 480x320)
   }
 
   tft.setSwapBytes(oldSwap);
@@ -13779,9 +17609,13 @@ static bool drawBmp16FromFS(const String &filename, int16_t x, int16_t y) {
   }
 
   for (uint16_t row = 0; row < h; row++) {
-    bmpFS.read(lineBuffer, rowSize);
+    if (bmpFS.read(lineBuffer, rowSize) != (int)rowSize) {
+      Serial.printf("[BMP16] Koniec pliku przed koncem obrazu (%s)\n", filename.c_str());
+      break;
+    }
     // Dane sÄ… juĹĽ w RGB565, przekazujemy bezpoĹ›rednio
     tft.pushImage(x, y--, w, 1, (uint16_t *)lineBuffer);
+    if ((row & 3) == 3) yield();
   }
 
   free(lineBuffer);
@@ -13904,6 +17738,7 @@ static int       g_img_scale = 1;          // aktualny wspolczynnik skalowania
 static int       g_img_row_src = -1;       // ostatnio zapisany wiersz zrodla
 static int       g_img_dst_h = 320;        // docelowa wysokosc po skalowaniu
 static bool      g_img_has_alpha = false;
+static int       g_png_last_y = -1;        // ostatni wiersz PNG (do karmienia WDT)
 
 static uint16_t imgRgb565(uint8_t r, uint8_t g, uint8_t b) {
   return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -13942,27 +17777,40 @@ static void imgBufPixel(int srcX, int srcY, uint16_t color) {
 
 // Callback JPEG: dane przychodza w blokach MCU (np. 8x8/16x16). TJpg_Decoder
 // sam skaluje i przekazuje juz WSPOLRZEDNE DOCELOWE (po setJpgScale), wiec nie
-// dzielimy ich ponownie - wypelniamy prostokat wprost w buforze wiersza.
+// dzielimy ich ponownie. Wypelniamy bufor wiersza i wysylamy do TFT dopiero
+// gdy dekoder przechodzi do nowego wiersza - inaczej pushImage() co MCU
+// wysylalby ten sam wiersz ~szer/16 razy (wolny ekran powitalny).
 static bool tjpgOutput(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
   if (!g_img_rowbuf) return false;
-  int W = tft.width(), H = tft.height();
+  const int W = tft.width(), H = tft.height();
   for (uint16_t row = 0; row < h; row++) {
-    int dy = y + row;
+    const int dy = y + row;
     if (dy < 0 || dy >= H) continue;
+    if (dy != g_img_row_src) {
+      imgRowBufFlush();
+      g_img_row_src = dy;
+      memset(g_img_rowbuf, 0, sizeof(uint16_t) * W);
+    }
     uint16_t *dst = g_img_rowbuf;
-    uint16_t *src = bitmap + row * w;
+    const uint16_t *src = bitmap + row * w;
     for (uint16_t col = 0; col < w; col++) {
-      int dx = x + col;
+      const int dx = x + col;
       if (dx >= 0 && dx < W) dst[dx] = src[col];
     }
-    tft.pushImage(0, dy, W, 1, g_img_rowbuf);
+    if ((dy & 7) == 7) yield();   // karm WDT przy dlugim dekodzie JPEG (welcome)
   }
   return true;
 }
 
-// Callback PNG - jeden blok RGBA = jeden piksel.
+// Callback PNG - jeden blok RGBA = jeden piksel. Co nowy wiersz zrodlowy
+// karmimy WDT - duze PNG (wlasna grafika powitalna) potrafi dekodowac sie
+// dlugo i resetowac nas bez tego (patrz v1.2e3 wdt-welcome-fix).
 static void pngleDraw(pngle_t *pngle, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t rgba[4]) {
   (void)pngle; (void)w; (void)h;
+  if ((int)y != g_png_last_y) {
+    if (g_png_last_y >= 0) yield();
+    g_png_last_y = (int)y;
+  }
   if (rgba[3] == 0) return;  // piksel w pelni przezroczysty - zostaw czarne tlo
   imgBufPixel((int)x, (int)y, imgRgb565(rgba[0], rgba[1], rgba[2]));
 }
@@ -13982,9 +17830,16 @@ static bool drawPngFromFS(const String &path) {
   fs::File f = LittleFS.open(path, "r");
   if (!f) return false;
 
-  static uint8_t buf[2048];   // statyczny - zbyt duzy na stos
+  static const size_t DRAW_PNG_BUF_CAP = 2048;
+  static uint8_t *buf = nullptr;   // 2 KB w PSRAM (oszczedza DRAM)
+  if (buf == nullptr) {
+    buf = (uint8_t *)heap_caps_malloc(DRAW_PNG_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == nullptr) buf = (uint8_t *)malloc(DRAW_PNG_BUF_CAP);
+    if (buf == nullptr) { f.close(); return false; }
+  }
   pngle_t *pngle = pngle_new();
   if (!pngle) { f.close(); return false; }
+  g_png_last_y = -1;   // reset licznika wierszy WDT
   pngle_set_init_callback(pngle, pngleInit);
   pngle_set_draw_callback(pngle, pngleDraw);
 
@@ -13993,8 +17848,8 @@ static bool drawPngFromFS(const String &path) {
   while (f.available() || remain > 0) {
     // pngle_feed() moze skonsumowac tylko czesc podanego bufora - pozostale
     // bajty trzeba podac ponownie (inaczej gubimy dane i obraz sie psuje).
-    if (f.available() && remain < sizeof(buf)) {
-      int len = f.read(buf + remain, sizeof(buf) - remain);
+    if (f.available() && remain < DRAW_PNG_BUF_CAP) {
+      int len = f.read(buf + remain, DRAW_PNG_BUF_CAP - remain);
       if (len > 0) remain += len;
     }
     if (remain == 0) break;
@@ -14030,6 +17885,7 @@ static bool drawJpgFromFS(const String &path) {
   TJpgDec.setJpgScale(g_img_scale);
   TJpgDec.setCallback(tjpgOutput);
   JRESULT jr = TJpgDec.drawFsJpg(0, 0, path, LittleFS);
+  imgRowBufFlush();  // wyślij ostatni wiersz (tjpgOutput go nie wysyła)
   return jr == JDR_OK;
 }
 
@@ -14731,6 +18587,53 @@ static void drawAprsAlertCloseButton() {
                APRS_ALERT_CLOSE_BTN_X + 7, APRS_ALERT_CLOSE_BTN_Y + APRS_ALERT_CLOSE_BTN_H - 7, TFT_BLACK);
 }
 
+// Przycisk REPLY (RX -> TX): odpowiedz do stacji z ekranu alertu APRS.
+static void drawAprsAlertReplyButton() {
+  const bool classic = uiStyleClassic();
+  const uint16_t fg = classic ? TFT_BLACK : UI_COL_BG;
+  const uint16_t fill = classic ? TFT_RADIO_ORANGE : 0x07E0;
+  const uint16_t border = classic ? TFT_WHITE : UI_COL_ACCENT2;
+  tft.fillRoundRect(APRS_ALERT_REPLY_BTN_X, APRS_ALERT_REPLY_BTN_Y,
+                    APRS_ALERT_REPLY_BTN_W, APRS_ALERT_REPLY_BTN_H, 6, fill);
+  tft.drawRoundRect(APRS_ALERT_REPLY_BTN_X, APRS_ALERT_REPLY_BTN_Y,
+                    APRS_ALERT_REPLY_BTN_W, APRS_ALERT_REPLY_BTN_H, 6, border);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(fg);
+  tft.setTextSize(2);
+  tft.drawString("REPLY", APRS_ALERT_REPLY_BTN_X + APRS_ALERT_REPLY_BTN_W / 2,
+                 APRS_ALERT_REPLY_BTN_Y + APRS_ALERT_REPLY_BTN_H / 2 - 1);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextSize(1);
+}
+
+static bool isAprsAlertReplyButtonHit(uint16_t x, uint16_t y) {
+  return x >= APRS_ALERT_REPLY_BTN_X && x <= APRS_ALERT_REPLY_BTN_X + APRS_ALERT_REPLY_BTN_W &&
+         y >= APRS_ALERT_REPLY_BTN_Y && y <= APRS_ALERT_REPLY_BTN_Y + APRS_ALERT_REPLY_BTN_H;
+}
+
+// Przycisk HISTORIA (B3): podglad ostatnich wiadomosci APRS RX/TX.
+static void drawAprsAlertHistoryButton() {
+  const bool classic = uiStyleClassic();
+  const uint16_t fg = classic ? TFT_BLACK : UI_COL_BG;
+  const uint16_t fill = classic ? TFT_RADIO_ORANGE : 0x5AFE;
+  const uint16_t border = classic ? TFT_WHITE : UI_COL_ACCENT2;
+  tft.fillRoundRect(APRS_ALERT_HIST_BTN_X, APRS_ALERT_HIST_BTN_Y,
+                    APRS_ALERT_HIST_BTN_W, APRS_ALERT_HIST_BTN_H, 6, fill);
+  tft.drawRoundRect(APRS_ALERT_HIST_BTN_X, APRS_ALERT_HIST_BTN_Y,
+                    APRS_ALERT_HIST_BTN_W, APRS_ALERT_HIST_BTN_H, 6, border);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(fg);
+  tft.setTextSize(1);
+  tft.drawString("HISTORIA", APRS_ALERT_HIST_BTN_X + APRS_ALERT_HIST_BTN_W / 2,
+                 APRS_ALERT_HIST_BTN_Y + APRS_ALERT_HIST_BTN_H / 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+static bool isAprsAlertHistoryButtonHit(uint16_t x, uint16_t y) {
+  return x >= APRS_ALERT_HIST_BTN_X && x < APRS_ALERT_HIST_BTN_X + APRS_ALERT_HIST_HIT_W &&
+         y >= APRS_ALERT_HIST_BTN_Y && y < APRS_ALERT_HIST_BTN_Y + APRS_ALERT_HIST_HIT_H;
+}
+
 static bool isAprsAlertCloseButtonHit(uint16_t x, uint16_t y) {
   int hitX = APRS_ALERT_CLOSE_BTN_X + ((APRS_ALERT_CLOSE_BTN_W - APRS_ALERT_CLOSE_HIT_W) / 2);
   int hitY = APRS_ALERT_CLOSE_BTN_Y + ((APRS_ALERT_CLOSE_BTN_H - APRS_ALERT_CLOSE_HIT_H) / 2);
@@ -14750,6 +18653,20 @@ static void dismissAprsAlertScreen() {
     return;
   }
   aprsAlertScreenActive = false;
+  // Uwaga: NIE kasuj aprsAlertDrawPending - mogl tam czekac nowszy alert,
+  // ktory nadszedl w trakcie wyswietlania tego; uiTaskLoop pokaze go w
+  // nastepnej iteracji (aprsAlertScreenActive jest juz false).
+  if (aprsMsgHistoryActive) {
+    // Alert nadpisaĹ‚ ekran historii w wyjÄ…tkowym wyĹ›cigu - przywrĂłÄ‡ historiÄ™.
+    drawAprsHistoryScreen();
+    return;
+  }
+  if (currentScreen == SCREEN_APRS_RADAR) {
+    // Radar rysuje siÄ™ sam przez aprsRadarTick() (nastÄ™pna klatka w UI_Task);
+    // nie przerysowujemy peĹ‚nej klatki tuĹĽ po alercie (pushSprite 480x320 +
+    // bezpoĹ›rednie rysowanie mogĹ‚o kolidowaÄ‡ ze stanem sprite'a po alercie).
+    return;
+  }
   drawScreen(currentScreen);
   if (currentScreen == SCREEN_HAM_CLOCK) {
     updateScreen1();
@@ -14802,20 +18719,27 @@ static void applyLedAlertBlinkMs(int blinkMs) {
   ledAlertBlinkMs = normalizeLedAlertBlinkMs(blinkMs);
 }
 
-static void triggerAprsRgbLedAlert() {
-  if (!enableLedAlert) {
-    return;
-  }
-
+static void triggerAprsRgbLedAlert(const APRSStation &station) {
+  // Osobne wylaczniki: dioda RGB i buzzer sa teraz niezalezne.
   unsigned long nowMs = millis();
-  rgbBlueAprsAlertActive = true;
-  rgbBlueAprsAlertUntilMs = nowMs + (unsigned long)ledAlertDurationMs;
-  rgbBlueAprsLastToggleMs = nowMs;
-  rgbBlueAprsStateOn = true;
-  applyRgbLedState(false, false, true);
+  if (enableLedAlert) {
+    rgbBlueAprsAlertActive = true;
+    rgbBlueAprsAlertUntilMs = nowMs + (unsigned long)ledAlertDurationMs;
+    rgbBlueAprsLastToggleMs = nowMs;
+    rgbBlueAprsStateOn = true;
+    applyRgbLedState(false, false, true);
+  } else {
+    rgbBlueAprsAlertActive = false;
+    rgbBlueAprsStateOn = false;
+  }
   // Krotki "pip-pip-pip" na wspolnym piezo (BUZZER_PIN). Alarm ma priorytet -
-  // aprsBeepPlay() sam sie wstrzyma, gdy alarm dzwoni.
-  aprsBeepPlay();
+  // aprsBeepPlay() sam sie wstrzyma, gdy alarm dzwoni. Sygnal dobierany wg typu
+  // stacji (dom/mobil/pieszy/...); bez stacji - domyslna sekwencja pippip.
+  // "Buzzer NOC" tez wymaga glosnika - wlaczenie NOC nie wylacza enableBuzzerAlert;
+  // aprsBeepPlayForStation sam wybiera cicha, pojedyncza nute dla NOC.
+  if (enableBuzzerAlert || aprsBuzzerNoc) {
+    aprsBeepPlayForStation(station);
+  }
 }
 
 static void updateStatusRgbLed() {
@@ -15141,8 +19065,9 @@ static void drawAprsAlertModern(const APRSStation &station) {
     aprsModernWxChip(356, 114, "CISN",
                      wx.hasPressure ? String(wx.pressureHpa, 0) + " hPa" : "--", TEXT);
   } else {
-    tft.fillRoundRect(10, 278, 460, 32, 7, CARD);
-    tft.drawRoundRect(10, 278, 460, 32, 7, BORDER);
+    // Pasek statusu skrocony, by zrobic miejsce na przycisk REPLY (350..468).
+    tft.fillRoundRect(10, 278, 328, 32, 7, CARD);
+    tft.drawRoundRect(10, 278, 328, 32, 7, BORDER);
     // Kropka statusu: zielona = dane kompletne (symbol + pozycja), zolta = czesciowe.
     String symRaw = getAPRSSymbolRaw(station);
     if (symRaw.length() == 0) symRaw = "-";
@@ -15150,7 +19075,7 @@ static void drawAprsAlertModern(const APRSStation &station) {
     tft.fillCircle(24, 294, 5, dataOk ? 0x07E0 : WARN);
     tft.setTextSize(1);
     tft.setTextColor(TEXT);
-    tft.setCursor(38, 284);
+    tft.setCursor(38, 287);
     tft.print(String("SYMBOL: ") + symRaw + "   |   " +
               (station.hasLatLon ? "POZYCJA: OK" : "POZYCJA: BRAK"));
     // Ostatnia aktualizacja (czas UTC) - czas odebrania ramki.
@@ -15158,16 +19083,26 @@ static void drawAprsAlertModern(const APRSStation &station) {
     struct tm utcTm;
     gmtime_r(&nowEpoch, &utcTm);
     char utcBuf[28];
-    strftime(utcBuf, sizeof(utcBuf), "AKTUALIZACJA: %H:%M:%SZ", &utcTm);
+    strftime(utcBuf, sizeof(utcBuf), "AKT %H:%M:%SZ", &utcTm);
     tft.setTextColor(FAINT);
-    tft.setCursor(38, 295);
+    tft.setCursor(38, 300);
     tft.print(utcBuf);
   }
+  drawAprsAlertHistoryButton();
+  drawAprsAlertReplyButton();
 }
 
 // Punkt wejscia ekranu alertu - wybiera styl wg ustawienia ekranow.
 void ALERT_Screen(const APRSStation &station) {
   if (!tftInitialized) {
+    return;
+  }
+  // Nie otwieraj alertu nad ekranem historii/popupem - odloż go do zamkniecia.
+  if (aprsMsgHistoryActive || aprsReplyPopupActive) {
+    portENTER_CRITICAL(&aprsAlertPendingMux);
+    aprsStationCopy(aprsAlertPendingStation, station);
+    aprsAlertDrawPending = true;
+    portEXIT_CRITICAL(&aprsAlertPendingMux);
     return;
   }
 
@@ -15316,8 +19251,158 @@ static void drawAprsAlertClassic(const APRSStation &station) {
   int descX = iconCenterX - ((int)iconDesc.length() * 12) / 2;
   tft.setCursor(descX, iconCenterY + 55);
   tft.print(iconDesc);
+
+  drawAprsAlertHistoryButton();
+  drawAprsAlertReplyButton();
 }
 
+
+// ================== HISTORIA WIADOMOSCI APRS (B3) ==================
+// Zamyka historie i wraca do tego, co bylo pod nia (alert albo ekran bazowy).
+void dismissAprsHistoryScreen() {
+  if (!aprsMsgHistoryActive) return;
+  aprsMsgHistoryActive = false;
+  const bool wasAlert = aprsMsgHistoryWasAlert;
+  const bool hadPrev = aprsMsgHistoryHadPrevScreen;
+  const ScreenType prevScreen = aprsMsgHistoryPrevScreen;
+  const bool returnToReply = aprsMsgHistoryReturnToReply;
+  aprsMsgHistoryWasAlert = false;
+  aprsMsgHistoryHadPrevScreen = false;
+  aprsMsgHistoryPrevScreen = SCREEN_OFF;
+  aprsMsgHistoryReturnToReply = false;
+  if (!tftInitialized) return;
+  if (returnToReply) {
+    // Historia otwarta z popupu APRS REPLY -> wroc do tego popupu.
+    aprsReplyPopupActive = true;
+    aprsReplyHistoryFilter = "";
+    aprsReplyDrawPopup();
+  } else if (wasAlert && aprsAlertScreenActive) {
+    ALERT_Screen(aprsAlertScreenStation);
+  } else if (aprsAlertDrawPending) {
+    // Alert APRS czekaĹ‚ na zakoĹ„czenie historii - pokaĹĽ go teraz.
+    APRSStation pendingStation;
+    portENTER_CRITICAL(&aprsAlertPendingMux);
+    aprsStationCopy(pendingStation, aprsAlertPendingStation);
+    aprsAlertDrawPending = false;
+    portEXIT_CRITICAL(&aprsAlertPendingMux);
+    ALERT_Screen(pendingStation);
+  } else if (hadPrev) {
+    drawScreen(prevScreen);
+  } else {
+    drawScreen(currentScreen);
+  }
+}
+
+// Rysuje ekran historii wiadomosci APRS: lista RX (zielone) / TX (niebieskie).
+// Scroll: nacisniecie strzalek / pasek.  Rysuje tez przycisk X i tytul.
+void drawAprsHistoryScreen() {
+  if (!tftInitialized) return;
+  aprsHistoryEnsure();  // bufor w PSRAM - bezpiecznie gdy lista jeszcze pusta
+  tft.fillScreen(UI_COL_BG);
+  tft.fillRect(0, 0, 480, 40, TFT_NAVY);
+  tft.setTextColor(TFT_WHITE, TFT_NAVY);
+  tft.setTextDatum(MC_DATUM);
+  const bool filtered = aprsReplyHistoryFilter.length() > 0;
+  const String title = filtered ? ("ROZMOWA: " + aprsReplyHistoryFilter) : "HISTORIA APRS (RX/TX)";
+  tft.drawString(title, 240, 20, 2);
+  // Przycisk X (zamknij) - ten sam obszar dotykowy co alert.
+  tft.fillRoundRect(APRS_ALERT_CLOSE_BTN_X, APRS_ALERT_CLOSE_BTN_Y, APRS_ALERT_CLOSE_BTN_W, APRS_ALERT_CLOSE_BTN_H, 5, TFT_RADIO_ORANGE);
+  tft.drawRoundRect(APRS_ALERT_CLOSE_BTN_X, APRS_ALERT_CLOSE_BTN_Y, APRS_ALERT_CLOSE_BTN_W, APRS_ALERT_CLOSE_BTN_H, 5, TFT_BLACK);
+  tft.drawLine(APRS_ALERT_CLOSE_BTN_X + 7, APRS_ALERT_CLOSE_BTN_Y + 7,
+               APRS_ALERT_CLOSE_BTN_X + APRS_ALERT_CLOSE_BTN_W - 8, APRS_ALERT_CLOSE_BTN_Y + APRS_ALERT_CLOSE_BTN_H - 8, TFT_BLACK);
+  tft.drawLine(APRS_ALERT_CLOSE_BTN_X + APRS_ALERT_CLOSE_BTN_W - 8, APRS_ALERT_CLOSE_BTN_Y + 7,
+               APRS_ALERT_CLOSE_BTN_X + 7, APRS_ALERT_CLOSE_BTN_Y + APRS_ALERT_CLOSE_BTN_H - 8, TFT_BLACK);
+  tft.setTextDatum(TL_DATUM);
+
+  // fix54: pod mutexem - aprsMsgHistory[] moze byc aktualizowane przez loopTask.
+  lockAprsHistory();
+
+  // Policz wpisy widoczne po filtrze znaku.
+  int filteredCount = 0;
+  // Wskazniki (indeksy w kole) pasujacych wpisow, od najnowszego do najstarszego.
+  int filteredIndexes[APRSA_MSG_HISTORY_MAX];
+  for (int i = 0; i < aprsMsgHistoryHead; i++) {
+    const int idx = (aprsMsgHistoryWrite - 1 - i + APRSA_MSG_HISTORY_MAX * 10) % APRSA_MSG_HISTORY_MAX;
+    if (idx < 0) continue;
+    if (filtered) {
+      if (!aprsMsgHistory[idx].callsign.equalsIgnoreCase(aprsReplyHistoryFilter)) continue;
+    }
+    filteredIndexes[filteredCount++] = idx;
+    if (filteredCount >= APRSA_MSG_HISTORY_MAX) break;
+  }
+
+  if (filteredCount == 0) {
+    tft.setTextColor(UI_COL_FAINT);
+    tft.drawString(filtered ? "Brak rozmowy z tym znakiem" : "Brak wiadomosci", 20, 80, 2);
+    unlockAprsHistory();
+    return;
+  }
+
+  // Wyswietl pasujace wpisy (od najnowszego), z przewijaniem.
+  const int maxRows = APRS_HISTORY_MAX_ROWS;
+  const int rowH = 22;
+  const int startY = 48;
+  const int scrollLimit = (filteredCount > maxRows) ? (filteredCount - maxRows) : 0;
+  if (aprsMsgHistoryScroll > scrollLimit) aprsMsgHistoryScroll = scrollLimit;
+  if (aprsMsgHistoryScroll < 0) aprsMsgHistoryScroll = 0;
+
+  const int total = filteredCount;
+  const int visible = (total > maxRows) ? maxRows : total;
+  for (int i = 0; i < visible; i++) {
+    const int fi = i + aprsMsgHistoryScroll;
+    if (fi >= total) break;
+    const AprsMsgHistoryEntry &e = aprsMsgHistory[filteredIndexes[fi]];
+    const int y = startY + i * rowH;
+    const uint16_t txtCol = e.rx ? TFT_GREEN : TFT_SKYBLUE;
+    tft.setTextColor(txtCol, UI_COL_BG);
+    tft.setCursor(8, y);
+    tft.print(e.rx ? "RX" : "TX");
+    tft.setTextColor(TFT_WHITE, UI_COL_BG);
+    tft.setCursor(38, y);
+    tft.print(e.callsign.length() > 9 ? e.callsign.substring(0, 9) : e.callsign);
+    String body = e.text;
+    if (body.length() > 42) body = body.substring(0, 42);
+    tft.setCursor(120, y);
+    tft.print(body);
+  }
+  unlockAprsHistory();
+
+  // Pasek przewijania.
+  if (total > maxRows) {
+    int barTop = APRS_HISTORY_SCROLL_Y_TOP;
+    int barBot = APRS_HISTORY_SCROLL_Y_BOTTOM;
+    int barLen = barBot - barTop;
+    int thumbLen = barLen * maxRows / total;
+    if (thumbLen < 14) thumbLen = 14;
+    int thumbPos = barTop + (barLen - thumbLen) * aprsMsgHistoryScroll / (scrollLimit > 0 ? scrollLimit : 1);
+    tft.fillRoundRect(APRS_HISTORY_SCROLL_X, barTop, APRS_HISTORY_SCROLL_W, barLen, 4, TFT_DARKGREY);
+    tft.fillRoundRect(APRS_HISTORY_SCROLL_X, thumbPos, APRS_HISTORY_SCROLL_W, thumbLen, 4, TFT_SKYBLUE);
+    tft.drawString("^", APRS_HISTORY_SCROLL_X - 4, barTop - 14, 1);
+    tft.drawString("v", APRS_HISTORY_SCROLL_X - 4, barBot + 4, 1);
+  }
+}
+
+// Obsluga dotyku ekranu historii APRS.
+void handleAprsHistoryTouch(uint16_t x, uint16_t y, bool isNewTap) {
+  if (!isNewTap) return;
+  // Zamknij (X w rogu / gora).
+  if (isAprsAlertCloseButtonHit(x, y)) {
+    dismissAprsHistoryScreen();
+    return;
+  }
+  // Przewijanie (strzalki / pasek).
+  if (x >= 455 && x <= 480 && ((y >= 36 && y <= 52) || (y >= 296 && y <= 312))) {
+    const int total = aprsMsgHistoryHead;
+    const int maxRows = APRS_HISTORY_MAX_ROWS;
+    const int scrollLimit = (total > maxRows) ? (total - maxRows) : 0;
+    if (y <= 52) {   // ^
+      if (aprsMsgHistoryScroll > 0) aprsMsgHistoryScroll--;
+    } else {         // v
+      if (aprsMsgHistoryScroll < scrollLimit) aprsMsgHistoryScroll++;
+    }
+    drawAprsHistoryScreen();
+  }
+}
 
 // ================== ALERTY POGODOWE / BURZOWE (open-meteo) ==================
 // Kody WMO 95-99 to burza (w tym z gradem). 96/99 = grad.
@@ -15345,6 +19430,33 @@ static void drawWeatherAlertWindIcon(int cx, int cy) {
   tft.fillCircle(cx + 23, cy - 24, 6, c);
   tft.fillCircle(cx + 35, cy, 7, c);
   tft.fillCircle(cx + 30, cy + 24, 6, c);
+}
+
+// Ikona opadow sniegu (platek + drobne platki) rysowana gdy brak pliku grafiki.
+static void drawWeatherAlertSnowIcon(int cx, int cy) {
+  const uint16_t c = TFT_WHITE;
+  // Glowny pletek - 6 ramion
+  for (int i = 0; i < 6; i++) {
+    float a = (float)i * 3.14159f / 3.0f;
+    int x1 = (int)(cos(a) * 34.0f);
+    int y1 = (int)(sin(a) * 34.0f);
+    tft.drawLine(cx, cy, cx + x1, cy + y1, c);
+    // drobne "galezie" na koncach ramion
+    int x2 = (int)(cos(a + 0.5f) * 12.0f);
+    int y2 = (int)(sin(a + 0.5f) * 12.0f);
+    tft.drawLine(cx + x1, cy + y1, cx + x1 + x2, cy + y1 + y2, c);
+    int x3 = (int)(cos(a - 0.5f) * 12.0f);
+    int y3 = (int)(sin(a - 0.5f) * 12.0f);
+    tft.drawLine(cx + x1, cy + y1, cx + x1 + x3, cy + y1 + y3, c);
+  }
+  tft.fillCircle(cx, cy, 5, c);
+  // Dwa mniejsze platki obok
+  tft.fillCircle(cx - 55, cy + 40, 4, c);
+  tft.drawLine(cx - 55 - 8, cy + 40, cx - 55 + 8, cy + 40, c);
+  tft.drawLine(cx - 55, cy + 40 - 8, cx - 55, cy + 40 + 8, c);
+  tft.fillCircle(cx + 55, cy - 40, 4, c);
+  tft.drawLine(cx + 55 - 8, cy - 40, cx + 55 + 8, cy - 40, c);
+  tft.drawLine(cx + 55, cy - 40 - 8, cx + 55, cy - 40 + 8, c);
 }
 
 // Docelowy rozmiar grafiki alertu (burza/wiatr) na TFT 480x320. Grafika
@@ -15496,6 +19608,7 @@ static bool drawWeatherAlertIconFile(const String &path) {
             if (sy >= bh) sy = bh - 1;
             f.seek(off + (uint32_t)(bh - 1 - sy) * bmpRow);
             f.read(src, bmpRow);
+            if ((y & 7) == 7) yield();   // fix55: karm task WDT przy dlugim dekodzie (jak fix54 na mapie)
             uint16_t *dstRow = canvas + (uint32_t)y * WX_ICON_TARGET_W;
             for (int x = 0; x < WX_ICON_TARGET_W; x++) {
               int sx = (int)((int32_t)(x - dxOff) * bw / dw);
@@ -15531,39 +19644,57 @@ void drawWeatherAlertScreen() {
     return;
   }
   weatherAlertScreenActive = true;
-  weatherAlertScreenUntilMs = millis() + WEATHER_ALERT_DISPLAY_MS;
+  // fix59: wlacz ton NATYCHMIAST po wyswietleniu alertu (bez czekania na 500 ms
+  // cykl w loop) - buzzer gra przez caly czas wyswietlania ekranu.
+#if (BUZZER_PIN >= 0)
+  if (!alarmRinging && (enableBuzzerAlert || aprsBuzzerNoc)) {
+    uint32_t duty = (alarmVolume > 0) ? (uint32_t)alarmVolume : BUZZER_DUTY;
+    if (duty > ALM_VOL_MAX) duty = ALM_VOL_MAX;
+    buzzerRawTone(2000, duty);  // ~2 kHz = pasmo rezonansu piezo
+  }
+  wxAlertBuzzMs = millis();
+#endif
+  // fix57: czas wyswietlania (i pracy buzera) konfigurowalny w WWW (2..60 s).
+  weatherAlertScreenUntilMs = millis() + (unsigned long)weatherAlertDisplaySec * 1000UL;
 
-  const bool storm = weatherAlertInfo.storm;
-  const uint16_t accent = storm ? TFT_RED : TFT_ORANGE;
+  const bool snow = weatherAlertInfo.snow;
+  const bool storm = weatherAlertInfo.storm && !snow;
+  const uint16_t accent = snow ? TFT_WHITE : (storm ? TFT_RED : TFT_ORANGE);
 
   tft.fillScreen(TFT_BLACK);
 
-  // Grafika burzy/wiatru wypelnia CALY ekran 480x320 (fit=cover, bez czarnych
-  // pasow). Napisy i przycisk X rysowane na wierzchu grafiki.
-  const String iconPath = storm ? weatherIconStormPath : weatherIconWindPath;
+  // Grafika alertu wypelnia CALY ekran 480x320 (fit=cover, bez czarnych
+  // pasow). Napisy i przycisk X rysowane na wierzchu grafiki. Priorytet:
+  // snieg > burza > wiatr.
+  const String iconPath = snow ? weatherIconSnowPath : (storm ? weatherIconStormPath : weatherIconWindPath);
   if (!drawWeatherAlertIconFile(iconPath)) {
-    if (storm) {
+    if (snow) {
+      drawWeatherAlertSnowIcon(WX_ICON_TARGET_W / 2, WX_ICON_TARGET_H / 2);
+    } else if (storm) {
       drawWeatherAlertStormIcon(WX_ICON_TARGET_W / 2, WX_ICON_TARGET_H / 2);
     } else {
       drawWeatherAlertWindIcon(WX_ICON_TARGET_W / 2, WX_ICON_TARGET_H / 2);
     }
   }
 
-  // Napis alertu - czerwony, wysrodkowany na srodku ekranu, bez czarnego tla
-  // (tylko ramka akcentu + napisy). Wiersze: nazwa zjawiska, poryw, czas.
+  // Napis alertu - wysrodkowany na srodku ekranu, bez czarnego tla
+  // (tylko ramka akcentu + napisy). Wiersze: nazwa zjawiska, dane, czas.
   const int line1Y = 118, line2Y = 164, line3Y = 202;
   const int cxc = 240;
-  String title = String(storm ? tr(TR_WX_STORM) : tr(TR_WX_WIND));
-  String gust;
-  if (weatherAlertInfo.gustMs > 0.1f) {
-    gust = String((int)(weatherAlertInfo.gustMs + 0.5f)) + " m/s";
+  String title = String(snow ? tr(TR_WX_SNOW) : (storm ? tr(TR_WX_STORM) : tr(TR_WX_WIND)));
+  String detail;
+  if (snow) {
+    detail = String((int)(weatherAlertInfo.snowCm + 0.5f)) + " cm / " +
+             String((int)(weatherAlertInfo.precipMm + 0.5f)) + " mm";
+  } else if (weatherAlertInfo.gustMs > 0.1f) {
+    detail = String((int)(weatherAlertInfo.gustMs + 0.5f)) + " m/s";
   }
   String in6h = String(tr(TR_WX_IN_6H));
 
   tft.setTextSize(4);
   int w1 = tft.textWidth(title);
   tft.setTextSize(3);
-  int w2 = gust.length() ? tft.textWidth(gust) : 0;
+  int w2 = detail.length() ? tft.textWidth(detail) : 0;
   tft.setTextSize(2);
   int w3 = tft.textWidth(in6h);
   int boxW = w1 > w2 ? w1 : w2;
@@ -15577,15 +19708,15 @@ void drawWeatherAlertScreen() {
   tft.drawRect(boxX, boxY, boxW, boxH, accent);
 
   tft.setTextDatum(TC_DATUM);
-  // Napisy czerwone na przezroczystym tle - widac grafike, zadnego czarnego tla.
+  // Napisy na przezroczystym tle - widac grafike, zadnego czarnego tla.
   tft.setTextColor(TFT_RED);
   tft.setTextSize(4);
   tft.drawString(title, cxc, line1Y);
 
-  if (gust.length()) {
+  if (detail.length()) {
     tft.setTextColor(TFT_RED);
     tft.setTextSize(3);
-    tft.drawString(gust, cxc, line2Y);
+    tft.drawString(detail, cxc, line2Y);
   }
 
   tft.setTextColor(TFT_RED);
@@ -15602,13 +19733,29 @@ void dismissWeatherAlertScreen() {
     return;
   }
   weatherAlertScreenActive = false;
+  if (!alarmRinging && wxAlertBuzzMs != 0) {  // fix45: natychmiast cicho
+    wxAlertBuzzMs = 0;
+    buzzerRawTone(0, 0);
+  }
   drawScreen(currentScreen);
 }
 
 // Pobiera prognoze open-meteo (bez klucza API) i klasyfikuje zagrozenie
 // burzowe/wiatrowe dla najblizszych 6 godzin.
 bool fetchOpenMeteoAlerts() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  // fix32: krotki czek na NetGuard (nie poddawaj sie, gdy inny fetch
+  // wlasnie trzyma muteks) + zapamietaj powód niepowodzenia dla diagnostyki.
+  NetGuard netGuard(200);
+  if (!netGuard.acquired()) { weatherAlertLastFetchError = "netguard"; return false; }
   if (WiFi.status() != WL_CONNECTED) {
+    weatherAlertLastFetchError = "nowifi";
+    return false;
+  }
+  // fix55: duzy JSON (hourly + snowfall/precipitation) + String body w loop().
+  // Przy niskim heapie parse moze wywalic OOM - przenosimy probe na pozniej.
+  if (ESP.getFreeHeap() < 50000) {
+    weatherAlertLastFetchError = "lowmem";
     return false;
   }
 
@@ -15620,42 +19767,68 @@ bool fetchOpenMeteoAlerts() {
   } else if (userLocator.length() >= 4) {
     locatorToLatLon(userLocator, lat, lon);
   } else {
+    weatherAlertLastFetchError = "nocoords";
     return false;
   }
+  // fix33: zepsute wspolrzedne (nan / poza zakresem) -> spadek na lokator,
+  // inaczej open-meteo odpowiada HTTP 400 (np. "latitude=nan").
+  if (isnan(lat) || isnan(lon) || lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+    if (userLocator.length() >= 4) {
+      locatorToLatLon(userLocator, lat, lon);
+    } else {
+      weatherAlertLastFetchError = "nocoords";
+      return false;
+    }
+  }
 
-  WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
-  client.setInsecure();
+  WiFiClient client;   // open-meteo obsluguje plain HTTP - bez TLS/mbedTLS
 
   String base = openMeteoUrl.length() ? openMeteoUrl : String(DEFAULT_OPENMETEO_URL);
+  // fix34: ten fetch leci po plain HTTP (WiFiClient bez TLS). Jesli w
+  // ustawieniach jest https://, surowy HTTP na porcie 443 konczy sie 400
+  // ("plain HTTP request to HTTPS port"). open-meteo dziala po http.
+  if (base.startsWith("https://")) {
+    base = "http://" + base.substring(8);
+  }
   String sep = base.indexOf('?') >= 0 ? "&" : "?";
   String url = base + sep + "latitude=" + String(lat, 4) +
                "&longitude=" + String(lon, 4) +
-               "&hourly=weather_code,wind_gusts_10m,wind_speed_10m,cape" +
-               "&forecast_days=2&timezone=UTC";
+               "&hourly=weather_code,wind_gusts_10m,wind_speed_10m,cape,precipitation,snowfall" +
+               "&forecast_days=2&timezone=UTC&windspeed_unit=ms"; // zwroc wiatr w m/s, nie km/h
+  weatherAlertLastFetchUrl = url;  // fix33: do diagnostyki w statusie WWW
 
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(4000);
   if (!http.begin(client, url)) {
+    weatherAlertLastFetchError = "http_begin";
     return false;
   }
   int httpCode = http.GET();
   if (httpCode != HTTP_CODE_OK) {
+    weatherAlertLastFetchError = "http_" + String(httpCode);
     http.end();
     return false;
   }
+  // fix55: nie wciagaj nieproporcjonalnie duzego ciala (np. strony bledu) -
+  // String body na stercie moglby wyczerpac pamiec i zawiesic ESP32.
+  {
+    int32_t csz = http.getSize();
+    if (csz > 0 && csz > 65536) {
+      weatherAlertLastFetchError = "toobig";
+      http.end();
+      return false;
+    }
+  }
 
-  WiFiClient *stream = http.getStreamPtr();
-  DynamicJsonDocument filter(512);
-  filter["hourly"]["time"][0] = true;
-  filter["hourly"]["weather_code"][0] = true;
-  filter["hourly"]["wind_gusts_10m"][0] = true;
-  filter["hourly"]["wind_speed_10m"][0] = true;
-  filter["hourly"]["cape"][0] = true;
-
-  DynamicJsonDocument doc(8192);
-  DeserializationError err = deserializeJson(doc, *stream, DeserializationOption::Filter(filter));
+  // fix38: open-meteo odpowiada "Transfer-Encoding: chunked" - getStreamPtr()
+  // zwracal surowe bajty kawalkow (hex + CRLF) => json_InvalidInput.
+  // getString() odczytuje cialo i rozkodowuje chunking.
+  DynamicJsonDocument doc(16384);
+  String body = http.getString();
   http.end();
+  DeserializationError err = deserializeJson(doc, body);
   if (err) {
+    weatherAlertLastFetchError = String("json_") + err.c_str();
     return false;
   }
 
@@ -15664,8 +19837,45 @@ bool fetchOpenMeteoAlerts() {
   JsonArray gusts = doc["hourly"]["wind_gusts_10m"].as<JsonArray>();
   JsonArray winds = doc["hourly"]["wind_speed_10m"].as<JsonArray>();
   JsonArray capes = doc["hourly"]["cape"].as<JsonArray>();
+  JsonArray snows = doc["hourly"]["snowfall"].as<JsonArray>();
+  JsonArray preci = doc["hourly"]["precipitation"].as<JsonArray>();
   if (times.isNull() || times.size() == 0) {
-    return false;
+    // fix37: pusta odpowiedz bywa chwilowa - jeden twardy retry w tej probie.
+    yield();                 // karm WDT loop() przy kolejnym probie GET.
+    http.setTimeout(4000);
+    if (!http.begin(client, url)) {
+      weatherAlertLastFetchError = "http_begin2";
+      http.end();
+      return false;
+    }
+    int rc = http.GET();
+    if (rc == HTTP_CODE_OK) {
+      int32_t csz2 = http.getSize();
+      if (csz2 > 0 && csz2 > 65536) {
+        weatherAlertLastFetchError = "toobig";
+        http.end();
+        return false;
+      }
+      String body2 = http.getString();
+      doc.clear();
+      DeserializationError err2 = deserializeJson(doc, body2);
+      http.end();
+      if (!err2) {
+        times = doc["hourly"]["time"].as<JsonArray>();
+        wCodes = doc["hourly"]["weather_code"].as<JsonArray>();
+        gusts = doc["hourly"]["wind_gusts_10m"].as<JsonArray>();
+        winds = doc["hourly"]["wind_speed_10m"].as<JsonArray>();
+        capes = doc["hourly"]["cape"].as<JsonArray>();
+        snows = doc["hourly"]["snowfall"].as<JsonArray>();
+        preci = doc["hourly"]["precipitation"].as<JsonArray>();
+      }
+    } else {
+      http.end();
+    }
+    if (times.isNull() || times.size() == 0) {
+      weatherAlertLastFetchError = "empty";
+      return false;
+    }
   }
 
   // Znajdz indeks biezacej godziny (porownanie ISO w UTC).
@@ -15687,6 +19897,8 @@ bool fetchOpenMeteoAlerts() {
   bool stormDetected = false;
   float maxGust = 0.0f;
   float maxWind = 0.0f;
+  float maxSnow = 0.0f;
+  float sumPrecip = 0.0f;
   int worstCode = -1;
 
   for (int k = 0; k < 6; k++) {
@@ -15698,8 +19910,12 @@ bool fetchOpenMeteoAlerts() {
     float gust = gusts[i] | 0.0f;
     float wind = winds[i] | 0.0f;
     float cape = capes[i] | 0.0f;
+    float snow = (snows.isNull()) ? 0.0f : (snows[i] | 0.0f);
+    float prc = (preci.isNull()) ? 0.0f : (preci[i] | 0.0f);
     if (gust > maxGust) maxGust = gust;
     if (wind > maxWind) maxWind = wind;
+    if (snow > maxSnow) maxSnow = snow;
+    sumPrecip += prc;
     if (wcode > worstCode) worstCode = wcode;
     if (isWmoThunderCode(wcode) || cape >= 2000.0f) {
       stormDetected = true;
@@ -15709,13 +19925,18 @@ bool fetchOpenMeteoAlerts() {
   const bool windAlert = weatherAlertWindEnabled &&
                          (maxWind >= weatherAlertWindThresholdMs || maxGust >= weatherAlertWindThresholdMs);
   const bool stormAlert = weatherAlertStormEnabled && stormDetected;
+  const bool snowAlert = weatherAlertSnowEnabled && (maxSnow >= weatherAlertSnowThresholdCm);
 
   weatherAlertInfo.storm = stormAlert;
   weatherAlertInfo.wind = windAlert;
+  weatherAlertInfo.snow = snowAlert;
   weatherAlertInfo.gustMs = maxGust;
+  weatherAlertInfo.snowCm = maxSnow;
+  weatherAlertInfo.precipMm = sumPrecip;
   weatherAlertInfo.weatherCode = worstCode;
   weatherAlertInfo.updatedMs = millis();
-  weatherAlertInfo.active = (stormAlert || windAlert);
+  weatherAlertInfo.active = (stormAlert || windAlert || snowAlert);
+  weatherAlertLastFetchError = "ok";
   return true;
 }
 
@@ -15902,22 +20123,35 @@ static void drawGpsScreen() {
     g.print("SZUKA FIXU...");
   }
 
-  // --- Panel informacyjny (pozycja / czas / modul) ---
-  int infoX = boxX, infoY = boxY + boxH + 8, infoW = boxW, infoH = GPS_SCREEN_H - (infoY - GPS_SCREEN_Y) - 12;
+  // --- Panel informacyjny (pozycja / lokator / modul) ---
+  // Etykiety ("POZYCJA", "LOKATOR", "MODUL") nizej, dane powiekszone (font 2).
+  // Panel szerszy (do x=198, z 12px odstępem od paska SNR) i wyzszy; pozycja
+  // w 2 liniach LAT/LON, zeby pelna precyzja %.4f zmiescila sie w powiekszonej
+  // czcionce.
+  int infoX = boxX, infoY = boxY + boxH + 14, infoW = boxW + 16, infoH = GPS_SCREEN_H - (infoY - GPS_SCREEN_Y) - 14;
+  if (infoH < 120) infoH = 120;
   g.fillRoundRect(infoX, infoY, infoW, infoH, 6, GPS_BG_DARK);
   g.drawRoundRect(infoX, infoY, infoW, infoH, 6, border);
+  int ty = infoY + 10;
   g.setTextSize(1);
-  int ty = infoY + 6;
-  g.setTextColor(GPS_FAINT); g.setCursor(infoX + 8, ty); g.print("POZYCJA"); ty += 12;
+  g.setTextColor(GPS_FAINT); g.setCursor(infoX + 8, ty); g.print("POZYCJA"); ty += 18;
+  g.setTextSize(2);
   g.setTextColor(text);
-  char posBuf[40];
-  if (gpsHasPosition) snprintf(posBuf, sizeof(posBuf), "%.4f, %.4f", gpsLat, gpsLon);
-  else snprintf(posBuf, sizeof(posBuf), "--");
-  g.setCursor(infoX + 8, ty); g.print(posBuf); ty += 12;
-  g.setTextColor(GPS_FAINT); g.setCursor(infoX + 8, ty); g.print("LOKATOR"); ty += 12;
-  g.setTextColor(text); g.setCursor(infoX + 8, ty);
-  g.print(gpsLocator.length() ? gpsLocator : "--"); ty += 14;
-  g.setTextColor(GPS_FAINT); g.setCursor(infoX + 8, ty);
+  char latBuf[24], lonBuf[24];
+  if (gpsHasPosition) {
+    snprintf(latBuf, sizeof(latBuf), "LAT %.4f", gpsLat);
+    snprintf(lonBuf, sizeof(lonBuf), "LON %.4f", gpsLon);
+  } else {
+    snprintf(latBuf, sizeof(latBuf), "--");
+    snprintf(lonBuf, sizeof(lonBuf), "");
+  }
+  g.setCursor(infoX + 8, ty); g.print(latBuf); ty += 23;
+  g.setCursor(infoX + 8, ty); g.print(lonBuf); ty += 23;
+  g.setTextSize(1);
+  g.setTextColor(GPS_FAINT); g.setCursor(infoX + 8, ty); g.print("LOKATOR"); ty += 18;
+  g.setTextSize(2); g.setTextColor(text); g.setCursor(infoX + 8, ty);
+  g.print(gpsLocator.length() ? gpsLocator : "--"); ty += 23;
+  g.setTextSize(1); g.setTextColor(GPS_FAINT); g.setCursor(infoX + 8, ty);
   g.print(gpsSerialBegun ? "MODUL: OK" : "MODUL: BRAK");
 
   // --- Wykres nieba (sky plot) ---
@@ -15977,7 +20211,10 @@ void openGpsScreen() {
 static void updateGpsScreen() {
   if (!gpsScreenActive || !tftInitialized) return;
   unsigned long now = millis();
-  if (now - gpsScreenLastDrawMs < 300) return;
+  // 1000 ms zamiast 300 ms: modul GPS wysyla NMEA 1x/s, wiec czestsze
+  // rysowanie nie dodaje danych, a zajmuje magistrale SPI (pushSprite
+  // 480x320) i opoznia odczyt UART2 w loop() (gpsUpdate()).
+  if (now - gpsScreenLastDrawMs < 1000) return;
   gpsScreenLastDrawMs = now;
   drawGpsScreen();
   if (gpsScreenSpriteReady) gpsScreenSprite.pushSprite(0, 0);
@@ -16184,7 +20421,9 @@ static void gpsParseNmea(const String &line) {
       gpsLastFixMs = millis();
       gpsLocator = latLonToLocator(gpsLat, gpsLon, 6);
     } else {
+      // Fix sie skonczyl (GGA quality=0): przestan pokazywac stara pozycje.
       gpsFix = false;
+      gpsHasPosition = false;
     }
   } else if (type == "RMC") {
     if (n < 10) return;
@@ -16358,7 +20597,12 @@ static void gpsSendConfigureSequence() {
     gpsSerial.write(ubxCfgRate, sizeof(ubxCfgRate));
     delay(80);
   }
-  if (profile == 0 || profile == 1) {
+  // CFG-GNSS (GPS+SBAS) wysylamy TYLKO dla jawnie wybranych NEO-6M. W trybie
+  // "auto" tego bloku NIE wysylamy: wielo-konstelacyjne moduly (NEO-M8N/M10/
+  // ATGM336H) dostalyby sam GPS+SBAS i straciły GLONASS/Galileo/BeiDou - stąd
+  // "wiecznie 2 satelity w fixie" i brak synchronizacji czasu. NEO-6M i tak
+  // domyslnie ma GPS+SBAS, wiec nic nie traci.
+  if (profile == 1) {
     gpsSerial.write(ubxCfgGnss6, sizeof(ubxCfgGnss6));
     delay(80);
   }
@@ -16370,16 +20614,178 @@ static void gpsSendConfigureSequence() {
   Serial.println("[GPS] Sekwencja konfiguracyjna wyslana");
 }
 
-// (Re)inicjalizacja UART2 dla modulu GPS. Idempotentna - wywolywana po zmianie
-// ustawien w WWW bez restartu.
+// ===== Wejscie tekstowe WWW -> LOGGER (mostek HTTP, bez BLE) =====
+// Dawna funkcja BLE UART (Nordic UART Service) zostala usunieta - nie jest
+// juz potrzebna i zabierala ~200 KB DRAM (Bluedroid), co uniemozliwialo TLS
+// mapy HF przy niskim heapie. Zostaje tylko mostek HTTP /api/ble, ktory
+// ustawia te flagi; uiTaskLoop() wykonuje akcje na loggerKeyboardBuffer
+// w kontekscie UI (pod tftLock). Klawiatura LOGGER dziala tez dotykiem.
+// fix66: skad pochodzil ostatni SW restart (WIFI/TFT/IMPORT/WELCOME/TFT_ROT/CMD).
+// Ustawiany w requestRestart() przed restartem; przetrwa w RTC (deklaracja
+// przed uzyciem w handleBleLine()/requestRestart()). Gdy SOFTWARE restart zdarzy
+// sie "sam" a zrodlo jest puste - to nie jedna z tych sciezek (wazny trop).
+RTC_NOINIT_ATTR static char diagRestartSource[20];
+enum : uint8_t {
+  LOGGER_BT_NONE = 0,
+  LOGGER_BT_CHAR,        // wstaw znak (propaguje do loggerBtChar)
+  LOGGER_BT_BACK,        // wymaz 1 znak
+  LOGGER_BT_CLEAR,       // czysc caly bufor
+  LOGGER_BT_OK,          // zatwierdz (loggerCommitKeyboard)
+  LOGGER_BT_CANCEL,      // anuluj (zamknij klawiature bez zapisu)
+  LOGGER_BT_OPEN_FIELD,  // otworz pole loggerBtField do edycji
+  LOGGER_BT_MOVE,        // przesun focus na najblizsze pole (np. TAB)
+  LOGGER_BT_SKIP         // pomin (np. szybkie tapniecie gdy nic aktywnego)
+};
+volatile uint8_t loggerBtAction = LOGGER_BT_NONE;  // ustawiane przez /api/ble, zerowane w uiTaskLoop
+volatile char loggerBtChar = 0;
+volatile int  loggerBtField = LOG_F_CALL;
+// Pole dotykalne (LOG_F_*) uzywane przez telefon; -1 = brak aktywnego pola.
+volatile int  loggerBtActiveField = -1;
+// Wklejony ciag znakow (dla "LOGGER <text>"). Ustawiany w /api/ble (prosty
+// char[], bez alokacji String), zuzywany i czyszczony w uiTaskLoop.
+volatile char loggerBtClipBuf[16] = {0};
+volatile uint8_t loggerBtClipLen = 0;
+
+// Rozpoznaje pole loggera po nazwie tekstowej komendy (CALL/RSTS/RSTR/FREQ/NAME/QTH).
+static int loggerFieldFromName(const String &name) {
+  String n = name; n.trim(); n.toUpperCase();
+  if (n == "CALL")  return LOG_F_CALL;
+  if (n == "RSTS")  return LOG_F_RSTS;
+  if (n == "RSTR")  return LOG_F_RSTR;
+  if (n == "FREQ")  return LOG_F_FREQ;
+  if (n == "NAME")  return LOG_F_NAME;
+  if (n == "QTH")   return LOG_F_QTH;
+  return -1;
+}
+
+// Linia polecen z pola WWW "Napisz do LOGGER" (mostek -> LOGGER).
+void handleBleLine(const String &l) {
+  String c = l;
+  c.trim();
+  if (c.length() == 0) return;
+  Serial.printf("[LOG-WWW] linia: \"%s\"\n", c.c_str());
+  if (c.equalsIgnoreCase("INFO")) {
+    Serial.println("ESP32-HAM-CLOCK v" FIRMWARE_VERSION);
+    Serial.println(("WiFi: " + WiFi.localIP().toString()).c_str());
+    return;
+  }
+  if (c.equalsIgnoreCase("RESTART")) {
+    snprintf(diagRestartSource, sizeof(diagRestartSource), "%s", "CMD");
+    delay(100);
+    ESP.restart();
+    return;
+  }
+  if (c.equalsIgnoreCase("GPS?")) {
+    Serial.println(gpsEnabled ? (gpsFix ? "FIX" : "NOFIX") : "GPS OFF");
+    return;
+  }
+
+  // LOGGER: wpisywanie z telefonu (WWW) do klawiatury ekranowej.
+  if (c.equalsIgnoreCase("LOGGER") || c.equalsIgnoreCase("LOG") || c.equalsIgnoreCase("LOG?")) {
+    Serial.println("LOGGER CALL | RSTS | RSTR | FREQ | NAME | QTH");
+    return;
+  }
+
+  // Szybkie otwarcie pola: "L:CALL", "L:QTH" itd.
+  if (c.length() >= 2 && (c[0] == 'L' || c[0] == 'l') && c[1] == ':') {
+    String fn = c.substring(2);
+    int f = loggerFieldFromName(fn);
+    if (f < 0) { Serial.println("Pole: CALL|RSTS|RSTR|FREQ|NAME|QTH"); return; }
+    loggerBtField = f;
+    loggerBtAction = LOGGER_BT_OPEN_FIELD;
+    return;
+  }
+
+  if (c.startsWith("LOGGER ")) {
+    String fn = c.substring(7);
+    int f = loggerFieldFromName(fn);
+    if (f < 0) { Serial.println("Pole: CALL|RSTS|RSTR|FREQ|NAME|QTH"); return; }
+    loggerBtField = f;
+    loggerBtAction = LOGGER_BT_OPEN_FIELD;
+    return;
+  }
+
+  // Gdy klawiatura jest aktywna - tekst z WWW = wpisywanie.
+  if (loggerKeyboardActive && loggerBtActiveField >= 0) {
+    if (c.equalsIgnoreCase("OK") || c.equalsIgnoreCase("ENTER") ||
+        c.equalsIgnoreCase("COMMIT") || c.equalsIgnoreCase("OPT")) {
+      loggerBtAction = LOGGER_BT_OK;
+      return;
+    }
+    if (c.equalsIgnoreCase("BACK") || c.equalsIgnoreCase("BKSP") ||
+        c.equalsIgnoreCase("DEL") || c.equalsIgnoreCase("BACKSPACE")) {
+      loggerBtAction = LOGGER_BT_BACK;
+      return;
+    }
+    if (c.equalsIgnoreCase("CLR") || c.equalsIgnoreCase("CLEAR")) {
+      loggerBtAction = LOGGER_BT_CLEAR;
+      return;
+    }
+    if (c.equalsIgnoreCase("X") || c.equalsIgnoreCase("ESC") ||
+        c.equalsIgnoreCase("CANCEL") || c.equalsIgnoreCase("ANULUJ")) {
+      loggerBtAction = LOGGER_BT_CANCEL;
+      return;
+    }
+    if (c.equalsIgnoreCase("TAB") || c.equalsIgnoreCase("NEXT")) {
+      loggerBtAction = LOGGER_BT_MOVE;
+      return;
+    }
+    // Pojedynczy znak (lub ciag znakow) -> CHAR, dodawany w uiTaskLoop.
+    // Dozwolone: litery, cyfry i znaki klawiatury loggera.
+    if (c.length() == 1) {
+      char ch = c[0];
+      if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+          (ch >= 'a' && ch <= 'z') || ch == '.' || ch == '-' || ch == '/' || ch == ':') {
+        loggerBtChar = ch;
+        loggerBtAction = LOGGER_BT_CHAR;
+      }
+    } else {
+      // Ciag dluzszy niz 1 znak: wstaw go jako wiele znakow (przez uiTaskLoop).
+      String clip = c;
+      clip.trim();
+      if (clip.length() > 0) {
+        size_t n = clip.length();
+        if (n > 14) n = 14;
+        for (size_t i = 0; i < n; i++) loggerBtClipBuf[i] = clip[i];
+        loggerBtClipBuf[n] = 0;
+        loggerBtClipLen = (uint8_t)n;
+        loggerBtAction = LOGGER_BT_CHAR;
+      }
+    }
+    return;
+  }
+  // "UART2-<tekst>" -> wyslij surowy tekst do UART2 (jesli GPS uzywa UART2).
+  if (c.startsWith("UART2-")) {
+    String payload = c.substring(6);
+    // GPS_Task ma wylacznosc na UART2; wez mutex, zeby nie pisac w trakcie
+    // konfiguracji/readingu (end/begin w gpsApplyConfig) z tego watku.
+    if (gpsSerialMux && xSemaphoreTake(gpsSerialMux, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      if (gpsSerialBegun) {
+        gpsSerial.print(payload);
+        gpsSerial.print("\r\n");
+      }
+      xSemaphoreGive(gpsSerialMux);
+    }
+    return;
+  }
+  Serial.println(("Nieznana komenda: " + c + " (wpisz '?' )").c_str());
+}
+
 void gpsApplyConfig() {
   if (gpsEnabled) {
     if (!gpsSerialBegun || gpsLastBaudApplied != gpsBaud ||
         gpsLastRxApplied != gpsRxPin || gpsLastTxApplied != gpsTxPin) {
       gpsSerial.end();
       delay(10);
+      // Wiekszy bufor RX: podczas rysowania ekranu satelitow (pushSprite 480x320
+      // po SPI) oraz blokujacych pobraniach HTTPS odczyt z loop() moze byc
+      // opozniony o kilka sekund. 256 B = ~270 ms danych przy 9600 baud, 2048 B
+      // = ~2 s - za malo przy blokadzie TLS. 8192 B (~8.5 s) pokrywa najdluzsze
+      // blokady (fetchHamalert/POTA), zeby nie gubic ramek NMEA.
+      gpsSerial.setRxBufferSize(8192);
       gpsSerial.begin(gpsBaud, SERIAL_8N1, gpsRxPin, gpsTxPin);
       gpsSerialBegun = true;
+      gpsUartStartMs = millis();
       gpsLastBaudApplied = gpsBaud;
       gpsLastRxApplied = gpsRxPin;
       gpsLastTxApplied = gpsTxPin;
@@ -16415,7 +20821,10 @@ void gpsApplyConfig() {
 void gpsUpdate() {
   if (!gpsEnabled || !gpsSerialBegun) return;
   int budget = 0;
-  while (gpsSerial.available() && budget < 512) {
+  // Budzet 1024 B wspolgra z wiekszym buforem RX (2048 B): po dluzszej blokadzie
+  // (rysowanie ekranu satelitow) jedna wizyta oproznia zalegle ramki, zeby
+  // czas NMEA (gpsLastSentenceMs) nie starzal sie i FIX nie gasl.
+  while (gpsSerial.available() && budget < 1024) {
     String line = gpsSerial.readStringUntil('\n');
     budget += line.length() + 1;
     line.trim();
@@ -16425,13 +20834,86 @@ void gpsUpdate() {
       gpsParseNmea(line);
     }
   }
-  // Brak ramek przez 5 s = modul nie odpowiada -> gas FIX (nie pokazuj starych danych).
-  if (gpsFix && millis() - gpsLastFixMs > 5000) {
+  // Brak ramek przez 15 s = modul nie odpowiada -> gas FIX i pozycje (nie pokazuj
+  // starych danych jako aktualnych). gpsApplyPosition() przywroci pozycje reczna.
+  // 15 s (bylo 5 s): loop() potrafi byc zablokowany przez HTTPS na kilka sekund
+  // (HamAlert/POTA/QRZ) i wtedy 5 s mijalo mimo sprawnego modulu - ikona GPS
+  // szarzala bez powodu. Watchdog (gpsWatchdog) restartuje UART po 10 s ciszy.
+  if (gpsFix && millis() - gpsLastFixMs > 15000) {
     gpsFix = false;
+    gpsHasPosition = false;
+    gpsSatCount = 0;
   }
   // Zegar z NMEA (dziala bez NTP/internetu).
   gpsApplyTime();
   gpsApplyPosition();
+}
+
+// Watchdog modulu GPS. Restartuje UART2 i wysyla ponownie sekwencje
+// konfiguracyjna, gdy modul przestal nadawac - bez restartu ESP32.
+//
+// Dwa przypadki:
+//  1) modul nadawal i zamilkl  -> silence liczone od gpsLastSentenceMs (10 s),
+//  2) modul NIE wyslal ani jednej ramki od startu UART2 -> silence liczone od
+//     gpsUartStartMs (20 s, modul potrzebuje czasu na pierwszy NMEA).
+// Przypadek 2 byl wczesniej pomijany (warunek gpsSentenceCount == 0 wychodzil
+// natychmiast), wiec modul, ktory nie wystartowal albo zgubil konfiguracje,
+// pozostawal martwy do restartu urzadzenia - GPS nigdy nie wracal.
+// Wywolywany z poczatku loop(), PRZED blokadami sieciowymi.
+void gpsWatchdog() {
+  if (!gpsEnabled || !gpsSerialBegun) return;
+
+  static unsigned long lastCheckMs = 0;
+  static unsigned long lastReinitMs = 0;
+  unsigned long now = millis();
+  if (now - lastCheckMs < 1000) return;   // max raz na sekunde, tani koszt
+  lastCheckMs = now;
+
+  bool everFrames = (gpsSentenceCount > 0);
+  unsigned long silence = everFrames ? (now - gpsLastSentenceMs) : (now - gpsUartStartMs);
+  unsigned long limitMs = everFrames ? 10000UL : 20000UL;
+  if (silence < limitMs) return;
+  if (lastReinitMs != 0 && (now - lastReinitMs) < 30000UL) return;  // backoff 30 s
+  lastReinitMs = now;
+
+  Serial.printf("[GPS] WATCHDOG: cisza %lu s (%s) - restart UART2 i re-konfiguracja\n",
+                silence / 1000UL, everFrames ? "modul zamilkl" : "brak pierwszej ramki");
+  gpsSerial.end();
+  delay(50);
+  // Wymus pelny begin() oraz ponowna sekwencje UBX/NMEA w gpsApplyConfig().
+  gpsLastBaudApplied = -1;
+  gpsLastRxApplied = -1;
+  gpsLastTxApplied = -1;
+  gpsLastProfileApplied = -1;
+  gpsConfigured = false;
+  gpsConfigureSentMs = 0;
+  gpsSentenceCount = 0;
+  gpsHasPosition = false;
+  gpsFix = false;
+  gpsSatCount = 0;
+  gpsUartStartMs = millis();
+  gpsSerialBegun = false;   // gpsApplyConfig() wykona begin() od nowa
+  gpsApplyConfig();         // begin(baud,rx,tx) + sekwencja UBX/NMEA
+}
+
+// Task GPS na Core 0: oproznianie bufora RX UART2 oraz watchdog dzialaja NON-STOP.
+void gpsTask(void *pvParameters) {
+  Serial.println("[GPS TASK] Started on Core 0");
+  while (true) {
+    // Wzajemne wylaczanie z komenda debug "UART2-" (loop). Jesli mutex sie
+    // zwalnia (maks. 1 s), pom� wisz jedna probe i sprobuj ponownie.
+    if (gpsSerialMux) {
+      if (xSemaphoreTake(gpsSerialMux, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        continue;
+      }
+    }
+    gpsApplyConfig();
+    gpsUpdate();
+    gpsWatchdog();
+    if (gpsSerialMux) xSemaphoreGive(gpsSerialMux);
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
 }
 
 // Zapamietuje recznie ustawiona pozycje (z WWW), zeby moc ja przywrocic po
@@ -16461,16 +20943,26 @@ void gpsApplyPosition() {
     userLocator = userLocatorManual;
     gpsPositionOverrideActive = false;
   }
+  // Automatyczny domyslny region mapy propagacji wg aktualnej pozycji
+  // (tez z GPS), dopoki uzytkownik nie wybral regionu recznie.
+  if (!propRegionManualSelect && userLocator.length() >= 4) {
+    propRegionIndex = propRegionForLocator(userLocator);
+  }
 }
 
 bool gpsModuleDetected() {
-  return gpsEnabled && gpsSentenceCount > 0 && (millis() - gpsLastSentenceMs) < 5000;
+  return gpsEnabled && gpsSentenceCount > 0 && (millis() - gpsLastSentenceMs) < 10000;
 }
 
 void updateUserLatLonFromLocator() {
   if (userLocator.length() >= 4) {
     locatorToLatLon(userLocator, userLat, userLon);
     userLatLonValid = true;
+    // Automatyczny domyslny region mapy propagacji wg lokatora
+    // (nie nadpisuje recznego wyboru uzytkownika).
+    if (!propRegionManualSelect) {
+      propRegionIndex = propRegionForLocator(userLocator);
+    }
   } else {
     userLat = 0.0;
     userLon = 0.0;
@@ -16982,6 +21474,593 @@ float calculateBearing(double lat1, double lon1, double lat2, double lon2) {
     return (float)bearingDeg;
 }
 
+// ==========================================================================
+// NOWE EKRANY: WARUNKI (18), GRAY-LINE (19), KSIĘŻYC/EME (20)
+// ==========================================================================
+static const double HF_D2R = 0.017453292519943295;
+static const double HF_R2D = 57.29577951308232;
+
+
+
+static bool hamUtcNow(struct tm &out) {
+  time_t now = time(nullptr);
+  if (now < 100000) return false;
+  gmtime_r(&now, &out);
+  return true;
+}
+static int hamDayOfYear(int y, int m, int d) {
+  static const int cum[13] = {0,0,31,59,90,120,151,181,212,243,273,304,334};
+  int doy = cum[(m >= 1 && m <= 12) ? m : 1] + d;
+  bool leap = ((y % 4 == 0) && (y % 100 != 0)) || (y % 400 == 0);
+  if (leap && m > 2) doy++;
+  return doy;
+}
+static void hamSunDeclEq(int doy, double hourUtc, double &declRad, double &eqMin) {
+  double g = 2.0 * M_PI / 365.0 * (doy - 1 + (hourUtc - 12.0) / 24.0);
+  eqMin = 229.18 * (0.000075 + 0.001868 * cos(g) - 0.032077 * sin(g)
+                    - 0.014615 * cos(2 * g) - 0.040849 * sin(2 * g));
+  declRad = 0.006918 - 0.399912 * cos(g) + 0.070257 * sin(g)
+            - 0.006758 * cos(2 * g) + 0.000907 * sin(2 * g)
+            - 0.002697 * cos(3 * g) + 0.00148 * sin(3 * g);
+}
+static int hamSunRiseSet(double lat, double lon, int doy, double zenithDeg,
+                         double &riseMin, double &setMin) {
+  double decl, eq;
+  hamSunDeclEq(doy, 12.0, decl, eq);
+  double latr = lat * HF_D2R;
+  double cz = cos(zenithDeg * HF_D2R);
+  double denom = cos(latr) * cos(decl);
+  if (fabs(denom) < 1e-9) return 1;
+  double cosha = cz / denom - tan(latr) * tan(decl);
+  if (cosha > 1.0) return 1;
+  if (cosha < -1.0) return 2;
+  double ha = acos(cosha) * HF_R2D;
+  riseMin = 720.0 - 4.0 * (lon + ha) - eq;
+  setMin = 720.0 - 4.0 * (lon - ha) - eq;
+  while (riseMin < 0) riseMin += 1440.0;
+  while (riseMin >= 1440.0) riseMin -= 1440.0;
+  while (setMin < 0) setMin += 1440.0;
+  while (setMin >= 1440.0) setMin -= 1440.0;
+  return 0;
+}
+static void hamSunAltAz(double lat, double lon, const struct tm &t, double &elevDeg, double &azDeg) {
+  double hour = t.tm_hour + t.tm_min / 60.0 + t.tm_sec / 3600.0;
+  int doy = hamDayOfYear(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  double decl, eq;
+  hamSunDeclEq(doy, hour, decl, eq);
+  double latr = lat * HF_D2R;
+  double tst = hour * 60.0 + eq + 4.0 * lon;
+  double H = (tst / 4.0 - 180.0) * HF_D2R;
+  double se = sin(latr) * sin(decl) + cos(latr) * cos(decl) * cos(H);
+  if (se > 1.0) se = 1.0;
+  if (se < -1.0) se = -1.0;
+  elevDeg = asin(se) * HF_R2D;
+  double az = atan2(sin(H), cos(H) * sin(latr) - tan(decl) * cos(latr)) * HF_R2D + 180.0;
+  while (az < 0) az += 360.0;
+  while (az >= 360.0) az -= 360.0;
+  azDeg = az;
+}
+static void hamSubsolar(const struct tm &t, double &declDeg, double &subLonDeg) {
+  double hour = t.tm_hour + t.tm_min / 60.0 + t.tm_sec / 3600.0;
+  int doy = hamDayOfYear(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  double decl, eq;
+  hamSunDeclEq(doy, hour, decl, eq);
+  declDeg = decl * HF_R2D;
+  subLonDeg = (12.0 - hour) * 15.0;
+}
+struct HamMoon {
+  bool ok = false;
+  double raDeg = 0, decDeg = 0, eclLonDeg = 0, illumPct = 0, elongDeg = 0;
+  bool waxing = true;
+};
+static bool hamMoonCalc(int Y, int M, int D, double utcH, HamMoon &m) {
+  if (Y < 2000 || M < 1 || M > 12) return false;
+  double d = 367.0 * Y - floor(7.0 * (Y + floor((M + 9) / 12.0)) / 4.0)
+             + floor(275.0 * M / 9.0) + D - 730530.0 + utcH / 24.0;
+  double ws = fmod(282.9404 + 4.70935e-5 * d, 360.0); if (ws < 0) ws += 360.0;
+  double es = 0.016709 - 1.151e-9 * d;
+  double Ms = fmod(356.0470 + 0.9856002585 * d, 360.0); if (Ms < 0) Ms += 360.0;
+  double Ls = fmod(ws + Ms, 360.0); if (Ls < 0) Ls += 360.0;
+  double Es = Ms + es * (180.0 / M_PI) * sin(Ms * HF_D2R) * (1.0 + es * cos(Ms * HF_D2R));
+  double xs = cos(Es * HF_D2R) - es;
+  double ys = sqrt(1.0 - es * es) * sin(Es * HF_D2R);
+  double vs = atan2(ys, xs) * HF_R2D;
+  double sunLon = fmod(vs + ws, 360.0); if (sunLon < 0) sunLon += 360.0;
+
+  double Nm = fmod(125.1228 - 0.0529538083 * d, 360.0); if (Nm < 0) Nm += 360.0;
+  double im = 5.1454;
+  double wm = fmod(318.0634 + 0.1643573223 * d, 360.0); if (wm < 0) wm += 360.0;
+  double am = 60.2666;
+  double em = 0.054900;
+  double Mm = fmod(115.3654 + 13.0649929509 * d, 360.0); if (Mm < 0) Mm += 360.0;
+  double Em = Mm + em * (180.0 / M_PI) * sin(Mm * HF_D2R) * (1.0 + em * cos(Mm * HF_D2R));
+  double xm = am * (cos(Em * HF_D2R) - em);
+  double ym = am * sqrt(1.0 - em * em) * sin(Em * HF_D2R);
+  double rm = hypot(xm, ym);
+  double vm = atan2(ym, xm) * HF_R2D;
+  double xe = rm * (cos(Nm * HF_D2R) * cos((vm + wm) * HF_D2R)
+                    - sin(Nm * HF_D2R) * sin((vm + wm) * HF_D2R) * cos(im * HF_D2R));
+  double ye = rm * (sin(Nm * HF_D2R) * cos((vm + wm) * HF_D2R)
+                    + cos(Nm * HF_D2R) * sin((vm + wm) * HF_D2R) * cos(im * HF_D2R));
+  double ze = rm * sin((vm + wm) * HF_D2R) * sin(im * HF_D2R);
+  double lonM = atan2(ye, xe) * HF_R2D;
+  double latM = atan2(ze, hypot(xe, ye)) * HF_R2D;
+  double ecl = (23.4393 - 3.563e-7 * d) * HF_D2R;
+  double xq = cos(latM * HF_D2R) * cos(lonM * HF_D2R);
+  double yq = cos(latM * HF_D2R) * sin(lonM * HF_D2R) * cos(ecl) - sin(latM * HF_D2R) * sin(ecl);
+  double zq = cos(latM * HF_D2R) * sin(lonM * HF_D2R) * sin(ecl) + sin(latM * HF_D2R) * cos(ecl);
+  double ra = atan2(yq, xq) * HF_R2D;
+  double dec = atan2(zq, hypot(xq, yq)) * HF_R2D;
+  double elong = fmod(lonM - sunLon, 360.0); if (elong < 0) elong += 360.0;
+  m.ok = true;
+  m.raDeg = fmod(ra, 360.0); if (m.raDeg < 0) m.raDeg += 360.0;
+  m.decDeg = dec;
+  m.eclLonDeg = fmod(lonM, 360.0); if (m.eclLonDeg < 0) m.eclLonDeg += 360.0;
+  m.elongDeg = elong;
+  m.illumPct = (1.0 - cos(elong * HF_D2R)) * 50.0;
+  m.waxing = (elong < 180.0);
+  return true;
+}
+static bool hamMoonAltAz(double lat, double lon, time_t when, double &altDeg, double &azDeg, HamMoon *outInfo) {
+  struct tm t;
+  gmtime_r(&when, &t);
+  double utcH = t.tm_hour + t.tm_min / 60.0 + t.tm_sec / 3600.0;
+  HamMoon m;
+  if (!hamMoonCalc(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, utcH, m)) return false;
+  double d = 367.0 * (t.tm_year + 1900) - floor(7.0 * ((t.tm_year + 1900) + floor((t.tm_mon + 1 + 9) / 12.0)) / 4.0)
+             + floor(275.0 * (t.tm_mon + 1) / 9.0) + t.tm_mday - 730530.0 + utcH / 24.0;
+  double ws = fmod(282.9404 + 4.70935e-5 * d, 360.0); if (ws < 0) ws += 360.0;
+  double Ms = fmod(356.0470 + 0.9856002585 * d, 360.0); if (Ms < 0) Ms += 360.0;
+  double Ls = fmod(ws + Ms, 360.0); if (Ls < 0) Ls += 360.0;
+  double gmst = fmod(Ls + 180.0 + utcH * 15.0, 360.0); if (gmst < 0) gmst += 360.0;
+  double lst = gmst + lon;
+  double H = lst - m.raDeg;
+  double latr = lat * HF_D2R, dr = m.decDeg * HF_D2R;
+  double se = sin(latr) * sin(dr) + cos(latr) * cos(dr) * cos(H * HF_D2R);
+  if (se > 1.0) se = 1.0; if (se < -1.0) se = -1.0;
+  altDeg = asin(se) * HF_R2D;
+  double az = atan2(sin(H * HF_D2R), cos(H * HF_D2R) * sin(latr) - tan(dr) * cos(latr)) * HF_R2D + 180.0;
+  while (az < 0) az += 360.0; while (az >= 360.0) az -= 360.0;
+  azDeg = az;
+  if (outInfo) *outInfo = m;
+  return true;
+}
+static void hamFmtHM(double minutes, char *buf) {
+  int mm = (int)(minutes + 0.5);
+  mm %= 1440; if (mm < 0) mm += 1440;
+  sprintf(buf, "%02d:%02d", mm / 60, mm % 60);
+}
+static String hamPhaseName(double illumPct, bool waxing) {
+  if (illumPct < 3.0) return "NÓW";
+  if (illumPct > 97.0) return "PEŁNIA";
+  if (illumPct < 45.0) return waxing ? "ROSNĄCY" : "MALEJĄCY";
+  if (illumPct > 55.0) return waxing ? "PRZYBYWAJĄCY" : "UBYWAJĄCY";
+  return waxing ? "I KWADRA" : "III KWADRA";
+}
+static bool hamNextFull(char *buf) {
+  double bestDiff = 999.0;
+  int bD = 0, bM = 0;
+  time_t base = time(nullptr);
+  for (int i = 0; i <= 35; i++) {
+    time_t tt = base + (time_t)i * 86400;
+    struct tm t; gmtime_r(&tt, &t);
+    HamMoon m;
+    if (!hamMoonCalc(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour + t.tm_min / 60.0, m)) continue;
+    double diff = fabs(m.elongDeg - 180.0);
+    if (diff < bestDiff) { bestDiff = diff; bD = t.tm_mday; bM = t.tm_mon + 1; }
+  }
+  static const char *monPl[13] = {"", "sty","lut","mar","kwi","maj","cze","lip","sie","wrz","paz","lis","gru"};
+  sprintf(buf, "%d %s", bD, (bM >= 1 && bM <= 12) ? monPl[bM] : "");
+  return true;
+}
+static uint16_t hamCondColor(const String &c) {
+  if (c.startsWith("Good") || c.startsWith("GOOD")) return UI_COL_GREEN;
+  if (c.startsWith("Fair") || c.startsWith("FAIR")) return UI_COL_WARN;
+  return UI_COL_RED;
+}
+static String hamCondShort(const String &c) {
+  if (c.startsWith("Good") || c.startsWith("GOOD")) return "GOOD";
+  if (c.startsWith("Fair") || c.startsWith("FAIR")) return "FAIR";
+  if (c.startsWith("Poor") || c.startsWith("POOR")) return "POOR";
+  return c.length() ? c : "--";
+}
+static int hamKpLevel(int kp) { return kp >= 5 ? (kp > 9 ? 5 : kp - 4) : 0; }
+static uint16_t hamKpColor(int kp) {
+  if (kp >= 7) return UI_COL_RED;
+  if (kp >= 5) return UI_COL_WARN;
+  return UI_COL_GREEN;
+}
+static void hamCard(int x, int y, int w, int h, uint16_t accent) {
+  tft.fillRoundRect(x, y, w, h, 6, UI_COL_CARD);
+  tft.drawRoundRect(x, y, w, h, 6, UI_COL_BORDER);
+  tft.fillRoundRect(x, y + 2, 4, h - 4, 2, accent);
+}
+
+// ---------------- EKRAN 18: WARUNKI ----------------
+static void drawWarunkiBody() {
+  tft.fillRect(0, UI_HEADER_H, 480, UI_FOOTER_Y - UI_HEADER_H, UI_COL_BG);
+  if (!propagationData.valid) {
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(24, 120, 2, "BRAK DANYCH PROPAGACJI", UI_COL_WARN);
+    if (uiVlwActive) uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    if (propagationData.lastError.length()) {
+      uiText(24, 150, 1, "Błąd: " + propagationData.lastError, UI_COL_FAINT);
+    } else {
+      uiText(24, 150, 1, "Czekam na pobranie (hamqsl.com)...", UI_COL_FAINT);
+    }
+    uiVlwEnd();
+    return;
+  }
+  int y = 30, h = 58, gap = 6, x0 = 8;
+  int w = (480 - x0 * 2 - gap * 3) / 4;
+  const char *labs[4] = {"SFI", "S/N", "K-INDEX", "A-INDEX"};
+  String vals[4] = {propagationData.sfi, propagationData.ssn, propagationData.kindex, propagationData.aindex};
+  uint16_t cols[4] = {UI_COL_WARN, UI_COL_ACCENT2, UI_COL_ACCENT, UI_COL_ACCENT};
+  for (int i = 0; i < 4; i++) {
+    int x = x0 + i * (w + gap);
+    hamCard(x, y, w, h, cols[i]);
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(x + 10, y + 6, 1, labs[i], UI_COL_FAINT, UI_COL_CARD);
+    uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT24_FILE);
+    uiText(x + 10, y + 20, 3, vals[i].length() ? vals[i] : "--", cols[i], UI_COL_CARD);
+    uiVlwEnd();
+  }
+  int kp = propagationData.kindex.toInt();
+  int gl = hamKpLevel(kp);
+  uint16_t kc = hamKpColor(kp);
+  int ys = 96;
+  tft.fillRoundRect(8, ys, 464, 26, 6, UI_COL_CARD);
+  tft.drawRoundRect(8, ys, 464, 26, 6, kc);
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(16, ys + 8, 1, "STATUS GEOMAGNETYCZNY", UI_COL_FAINT, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT20_FILE);
+  if (gl > 0) uiText(250, ys + 4, 2, String("G") + gl + " BURZA", kc, UI_COL_CARD);
+  else uiText(250, ys + 4, 2, "G0 SPOKOJNIE", kc, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(10, 126, 1, "PASMA - WARUNKI DZIEŃ / NOC", UI_COL_FAINT);
+  uiVlwEnd();
+  int yb = 140, hb = 62;
+  int wb = (480 - 16 - gap * 3) / 4;
+  for (int i = 0; i < 4; i++) {
+    int x = 8 + i * (wb + gap);
+    uint16_t acc = hamCondColor(propagationData.hfBandDay[i]);
+    hamCard(x, yb, wb, hb, acc);
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(x + 10, yb + 6, 1, propagationData.hfBandLabel[i], UI_COL_DIM, UI_COL_CARD);
+    uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(x + 10, yb + 20, 2, hamCondShort(propagationData.hfBandDay[i]), acc, UI_COL_CARD);
+    uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(x + 10, yb + 46, 1, "noc:", UI_COL_FAINT, UI_COL_CARD);
+    uiText(x + 10 + (int)tft.textWidth("noc:"), yb + 46, 1,
+           hamCondShort(propagationData.hfBandNight[i]),
+           hamCondColor(propagationData.hfBandNight[i]), UI_COL_CARD);
+    uiVlwEnd();
+  }
+  int yd = 212;
+  tft.fillRoundRect(8, yd, 464, 52, 6, UI_COL_CARD);
+  tft.drawRoundRect(8, yd, 464, 52, 6, UI_COL_BORDER);
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(18, yd + 8, 1, "MUF", UI_COL_FAINT, UI_COL_CARD);
+  uiText(250, yd + 8, 1, "X-RAY", UI_COL_FAINT, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT20_FILE);
+  uiText(18, yd + 20, 2, propagationData.muf.length() ? propagationData.muf : "--", UI_COL_TEXT, UI_COL_CARD);
+  uiText(250, yd + 20, 2, propagationData.xray.length() ? propagationData.xray : "--", UI_COL_TEXT, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(18, yd + 42, 1, "aktualizacja: " + String(propagationData.updated.length() ? propagationData.updated : "--"), UI_COL_FAINT, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(10, 272, 1, "Źródło: hamqsl.com solarxml · odświeżanie ~15 min", UI_COL_FAINT);
+  uiVlwEnd();
+}
+
+void drawWarunki() { drawWarunkiBody(); }
+
+void updateWarunkiData() {
+  if (!tftInitialized || currentScreen != SCREEN_WARUNKI || inMenu) return;
+  static uint32_t lastSig = 0;
+  uint32_t sig = (uint32_t)propagationData.fetchedAtMs;
+  sig ^= (uint32_t)(propagationData.valid ? 0x9E3779B9u : 0u);
+  if (propagationData.kindex.length()) sig ^= (uint32_t)propagationData.kindex[0] * 31u;
+  if (sig == lastSig) return;
+  lastSig = sig;
+  drawWarunkiBody();
+}
+
+// ---------------- EKRAN 19: GRAY-LINE ----------------
+static void drawGrayLineBody() {
+  tft.fillRect(0, UI_HEADER_H, 480, UI_FOOTER_Y - UI_HEADER_H, UI_COL_BG);
+  struct tm t;
+  if (!hamUtcNow(t)) {
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(24, 120, 2, "BRAK CZASU UTC (NTP)", UI_COL_WARN);
+    uiVlwEnd();
+    return;
+  }
+  if (!userLatLonValid) {
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(24, 110, 2, "BRAK QTH", UI_COL_WARN);
+    uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(24, 140, 1, "Ustaw locator/QTH w panelu WWW albo włącz GPS.", UI_COL_FAINT);
+    uiVlwEnd();
+    return;
+  }
+  int doy = hamDayOfYear(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  double sr = 0, ss = 0;
+  int st = hamSunRiseSet(userLat, userLon, doy, 90.833, sr, ss);
+  double cr = 0, cs = 0;
+  int cst = hamSunRiseSet(userLat, userLon, doy, 96.0, cr, cs);
+  char bufSr[8] = "--:--", bufSs[8] = "--:--";
+  if (st == 0) { hamFmtHM(sr, bufSr); hamFmtHM(ss, bufSs); }
+  int y = 30, gap = 6;
+  tft.fillRoundRect(8, y, 300, 38, 6, UI_COL_CARD);
+  tft.drawRoundRect(8, y, 300, 38, 6, UI_COL_BORDER);
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(16, y + 6, 1, "QTH", UI_COL_FAINT, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT20_FILE);
+  uiText(16, y + 15, 2, userLocator.length() ? userLocator : "QTH", UI_COL_TEXT, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  char qb[40];
+  sprintf(qb, "%.2f%c %.2f%c", fabs(userLat), userLat >= 0 ? 'N' : 'S', fabs(userLon), userLon >= 0 ? 'E' : 'W');
+  uiText(120, y + 18, 1, qb, UI_COL_DIM, UI_COL_CARD);
+  uiVlwEnd();
+  int xt = 314, wt = 158;
+  tft.fillRoundRect(xt, y, wt, 38, 6, UI_COL_CARD);
+  tft.drawRoundRect(xt, y, wt, 38, 6, UI_COL_BORDER);
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(xt + 8, y + 6, 1, "CZAS UTC", UI_COL_FAINT, UI_COL_CARD);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT20_FILE);
+  char tb[12]; sprintf(tb, "%02d:%02d", t.tm_hour, t.tm_min);
+  uiText(xt + 8, y + 15, 2, tb, UI_COL_ACCENT, UI_COL_CARD);
+  uiVlwEnd();
+  int y2 = 76, h2 = 60;
+  int w2 = (480 - 16 - gap * 2) / 3;
+  const char *l2[3] = {"WSCHOD", "ZACHOD", "DŁ. DNIA"};
+  String v2[3];
+  v2[0] = st == 0 ? String(bufSr) : (st == 2 ? String("DZIEŃ") : String("--"));
+  v2[1] = st == 0 ? String(bufSs) : (st == 2 ? String("DZIEŃ") : String("--"));
+  if (st == 0) {
+    double dl = ss - sr; if (dl < 0) dl += 1440.0;
+    char db[10]; sprintf(db, "%dh%02dm", (int)(dl / 60), (int)fmod(dl, 60.0));
+    v2[2] = db;
+  } else { v2[2] = "--"; }
+  for (int i = 0; i < 3; i++) {
+    int x = 8 + i * (w2 + gap);
+    hamCard(x, y2, w2, h2, i == 2 ? UI_COL_ACCENT : UI_COL_WARN);
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(x + 10, y2 + 7, 1, l2[i], UI_COL_FAINT, UI_COL_CARD);
+    uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT24_FILE);
+    uiText(x + 10, y2 + 22, 3, v2[i], i == 2 ? UI_COL_ACCENT : UI_COL_WARN, UI_COL_CARD);
+    uiVlwEnd();
+  }
+  int yb = 148, hb = 40, xb = 8, wb = 464;
+  tft.fillRoundRect(xb, yb, wb, hb, 6, UI_COL_CARD);
+  tft.drawRoundRect(xb, yb, wb, hb, 6, UI_COL_BORDER);
+  if (st == 0) {
+    int srx = xb + (int)(sr / 1440.0 * wb);
+    int ssx = xb + (int)(ss / 1440.0 * wb);
+    int x1 = srx < ssx ? srx : ssx;
+    int x2 = srx < ssx ? ssx : srx;
+    tft.fillRect(x1, yb + 6, x2 - x1, hb - 12, tft.color565(150, 170, 90));
+  }
+  int nowx = xb + (int)(((t.tm_hour * 60 + t.tm_min) / 1440.0) * wb);
+  tft.drawFastVLine(nowx, yb + 2, hb - 4, UI_COL_TEXT);
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(xb + 6, yb + 3, 1, "00:00", UI_COL_FAINT, UI_COL_CARD);
+  uiText(xb + wb - 34, yb + 3, 1, "24:00", UI_COL_FAINT, UI_COL_CARD);
+  uiVlwEnd();
+  int y3 = 198;
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(10, y3, 1, "OKNO GRAY-LINE (cywilny zmierzch -6°)", UI_COL_FAINT);
+  if (cst == 0 && st == 0) {
+    char b1[8], b2[8], b3[8], b4[8];
+    hamFmtHM(cr, b1); hamFmtHM(sr, b2); hamFmtHM(ss, b3); hamFmtHM(cs, b4);
+    String rano = String("RANO: ") + b1 + " - " + b2;
+    uiText(10, y3 + 14, 1, rano, UI_COL_WARN);
+    uiText(10 + (int)tft.textWidth(rano.c_str()), y3 + 14, 1, "  (wschód)", UI_COL_DIM);
+    String wiec = String("WIECZÓR: ") + b3 + " - " + b4;
+    uiText(10, y3 + 30, 1, wiec, UI_COL_WARN);
+    uiText(10 + (int)tft.textWidth(wiec.c_str()), y3 + 30, 1, "  (zachód)", UI_COL_DIM);
+  } else {
+    uiText(10, y3 + 14, 1, "Brak zmierzchu (dzień/noc polarna).", UI_COL_DIM);
+  }
+  uiText(10, 270, 1, "Najlepsze DX na 40/80 m, gdy świt/zachód u Ciebie i korespondenta.", UI_COL_FAINT);
+  uiVlwEnd();
+}
+
+void drawGrayLine() { drawGrayLineBody(); }
+
+void updateGrayLineData() {
+  if (!tftInitialized || currentScreen != SCREEN_GRAYLINE || inMenu) return;
+  struct tm t;
+  if (!hamUtcNow(t)) return;
+  static int lastMin = -1;
+  int m = t.tm_hour * 60 + t.tm_min;
+  if (m == lastMin) return;
+  lastMin = m;
+  drawGrayLineBody();
+}
+// ---------------- EKRAN 20: KSIĘŻYC / EME ----------------
+// Klasyczna tarcza Ksiezyca: ciemny dysk + oswietlony sierp zgodny z faza.
+static void drawMoonDisc(int cx, int cy, int R, double illumFrac, bool waxing) {
+  tft.fillCircle(cx, cy, R, UI_COL_CARD);
+  tft.drawCircle(cx, cy, R, UI_COL_BORDER);
+  double cosPhi = 1.0 - 2.0 * illumFrac;
+  uint16_t litCol = tft.color565(240, 238, 222);
+  for (int dy = -R; dy <= R; dy++) {
+    double k = sqrt((double)(R * R - dy * dy)) / (double)R;
+    if (k <= 0.0) continue;
+    int w = (int)(R * k);
+    int xt = (int)(R * cosPhi * k);
+    int x1, x2;
+    if (waxing) { x1 = xt; x2 = w; }
+    else        { x1 = -w; x2 = -xt; }
+    if (x2 < x1) continue;
+    tft.drawFastHLine(cx + x1, cy + dy, x2 - x1 + 1, litCol);
+  }
+}
+
+
+static void drawMoonBody() {
+  tft.fillRect(0, UI_HEADER_H, 480, UI_FOOTER_Y - UI_HEADER_H, UI_COL_BG);
+  struct tm t;
+  if (!hamUtcNow(t)) {
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(24, 120, 2, "BRAK CZASU UTC (NTP)", UI_COL_WARN);
+    uiVlwEnd();
+    return;
+  }
+  if (!userLatLonValid) {
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(24, 110, 2, "BRAK QTH", UI_COL_WARN);
+    uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(24, 140, 1, "Ustaw locator/QTH w panelu WWW albo włącz GPS.", UI_COL_FAINT);
+    uiVlwEnd();
+    return;
+  }
+  time_t nowT = time(nullptr);
+  double alt = 0, az = 0;
+  HamMoon mi;
+  bool ok = hamMoonAltAz(userLat, userLon, nowT, alt, az, &mi);
+  if (!ok) {
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(24, 120, 2, "BŁĄD OBLICZEŃ KSIĘŻYCA", UI_COL_WARN);
+    uiVlwEnd();
+    return;
+  }
+  const int cx = 70, cy = 96, R = 50;
+  drawMoonDisc(cx, cy, R, mi.illumPct / 100.0, mi.waxing);
+  uiVlwBegin(ROBOTO_FONT20_FILE);
+  uiText(140, 40, 2, hamPhaseName(mi.illumPct, mi.waxing), UI_COL_TEXT);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT24_FILE);
+  uiText(140, 62, 3, String((int)(mi.illumPct + 0.5)) + "%", UI_COL_ACCENT2);
+  uiVlwEnd();
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(140, 92, 1, mi.waxing ? "oświetlenie · przybywa" : "oświetlenie · ubywa", UI_COL_FAINT);
+  uiVlwEnd();
+  char fb[16]; hamNextFull(fb);
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(140, 106, 1, String("Pełnia: ") + fb, UI_COL_WARN);
+  uiVlwEnd();
+  int ym = 150, hm = 40, wm = (480 - 16 - 6 * 2) / 3;
+  const char *lm[3] = {"ELEWACJA", "AZYMUT", "DEKLINACJA"};
+  char vm[3][12];
+  sprintf(vm[0], "%.0f°", alt);
+  sprintf(vm[1], "%.0f°", az);
+  sprintf(vm[2], "%.1f°", mi.decDeg);
+  for (int i = 0; i < 3; i++) {
+    int x = 8 + i * (wm + 6);
+    hamCard(x, ym, wm, hm, UI_COL_ACCENT2);
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(x + 8, ym + 6, 1, lm[i], UI_COL_FAINT, UI_COL_CARD);
+    uiVlwEnd();
+    uiVlwBegin(ROBOTO_FONT20_FILE);
+    uiText(x + 8, ym + 16, 2, vm[i], UI_COL_ACCENT2, UI_COL_CARD);
+    uiVlwEnd();
+  }
+  // OKNA EME (Księżyc nad horyzontem). Pelny przebieg 24 h co 20 min to 73
+  // wywolan hamMoonAltAz() - najwolniejsza czesc przerysowania. Przeliczamy go
+  // tylko co 30 min i zapisujemy gotowe wiersze, reszta minut to samo rysowanie.
+  static long winKey = -1;
+  static bool winFound = false;
+  static String winTxt[3];
+  static int winN = 0;
+  long bucket = nowT / 1800;
+  if (bucket != winKey) {
+    winKey = bucket;
+    winN = 0;
+    bool inWin = false;
+    time_t winStart = 0;
+    double winMaxAlt = -90;
+    time_t endT = nowT + 24 * 3600;
+    for (time_t tt = nowT; tt <= endT; tt += 20 * 60) {
+      double a2, z2;
+      hamMoonAltAz(userLat, userLon, tt, a2, z2, nullptr);
+      if (a2 > 0.0) {
+        if (!inWin) { inWin = true; winStart = tt; winMaxAlt = a2; }
+        if (a2 > winMaxAlt) winMaxAlt = a2;
+      } else if (inWin) {
+        inWin = false;
+        if (winN < 2) {
+          struct tm s, e; gmtime_r(&winStart, &s); gmtime_r(&tt, &e);
+          char wbuf[48];
+          sprintf(wbuf, "%02d:%02d - %02d:%02d UTC · max el %d°",
+                  s.tm_hour, s.tm_min, e.tm_hour, e.tm_min, (int)(winMaxAlt + 0.5));
+          winTxt[winN++] = String(wbuf);
+        }
+      }
+    }
+    if (inWin && winN < 2) {
+      struct tm s; gmtime_r(&winStart, &s);
+      char wb[28];
+      sprintf(wb, "od %02d:%02d UTC (trwa)", s.tm_hour, s.tm_min);
+      winTxt[winN++] = String(wb);
+    }
+    winFound = (winN > 0);
+    if (winN == 0) winTxt[winN++] = "Brak okien w najbliższych 24 h.";
+  }
+  int ye = 198;
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(10, ye, 1, "OKNA EME (Księżyc nad horyzontem)", UI_COL_FAINT);
+  int yl = ye + 14;
+  for (int i = 0; i < winN && i < 3; i++) {
+    uiText(10, yl + i * 16, 1, winTxt[i], winFound ? UI_COL_ACCENT2 : UI_COL_DIM);
+  }
+  uiVlwEnd();
+  if (alt <= 0.0) {
+    uiVlwBegin(ROBOTO_FONT12_FILE);
+    uiText(10, 262, 1, "Księżyc teraz pod horyzontem.", UI_COL_FAINT);
+    uiVlwEnd();
+  }
+  uiVlwBegin(ROBOTO_FONT12_FILE);
+  uiText(10, 274, 1, "EME: niska strata, gdy Księżyc wysoko. Czasy UTC.", UI_COL_FAINT);
+  uiVlwEnd();
+}
+
+void drawMoon() { drawMoonBody(); }
+
+void updateMoonData() {
+  if (!tftInitialized || currentScreen != SCREEN_MOON || inMenu) return;
+  struct tm t;
+  if (!hamUtcNow(t)) return;
+  static int lastMin = -1;
+  int m = t.tm_hour * 60 + t.tm_min;
+  if (m == lastMin) return;
+  lastMin = m;
+  drawMoonBody();
+}
+
+static void drawKpToast() {
+  int kp = propagationData.valid ? propagationData.kindex.toInt() : 0;
+  int gl = hamKpLevel(kp);
+  int y = 296;
+  uint16_t bg = tft.color565(120, 20, 20);
+  tft.fillRoundRect(8, y, 464, 22, 6, bg);
+  tft.drawRoundRect(8, y, 464, 22, 6, UI_COL_RED);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.setCursor(16, y + 7);
+  tft.print("!!! BURZA GEOMAGNETYCZNA G");
+  tft.print(gl);
+  tft.print("  Kp=");
+  tft.print(kp);
+  tft.print("  - mozliwe zaniki HF");
+}
+
 String formatDistanceOrCountry(const DXSpot &spot, size_t maxLen) {
   if (spot.country.length() > 0) {
     String c = spot.country;
@@ -17118,12 +22197,23 @@ static String urlEncode(const String& value) {
 }
 
 bool ensureQrzSession(String &sessionKey) {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   static String cachedKey = "";
   static unsigned long cachedAt = 0;
   const unsigned long SESSION_TTL_MS = 30UL * 60UL * 1000UL; // 30 minut
 
   if (qrzUsername.length() == 0 || qrzPassword.length() == 0) {
     qrzStatus = "QRZ: no credentials";
+    return false;
+  }
+
+  // Guard pamieci: TLS na ESP32-S3 potrzebuje ~40 KB, a przy niskim heapie
+  // mbedtls crashuje (LoadProhibited) zamiast zwrocic blad. Bezpiecznie
+  // pominac probe - popup po prostu pokaze to, co juz mamy w cache.
+  if (ESP.getFreeHeap() < 55000) {
+    qrzStatus = "QRZ: low mem";
     return false;
   }
 
@@ -17150,7 +22240,7 @@ bool ensureQrzSession(String &sessionKey) {
   Serial.println("[QRZ DEBUG] Encoded pass preview: " + passPreview + " (total len=" + String(encodedPass.length()) + ")");
   
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(4000);
   static WiFiClientSecure qrzSessionClient;
   qrzSessionClient.setInsecure();
   http.begin(qrzSessionClient, url);
@@ -17200,7 +22290,14 @@ bool ensureQrzSession(String &sessionKey) {
 // Gdy znaku nie ma, kazde pole = "NOT_FOUND" i messages.status = "NOT_FOUND".
 bool fetchHamDbCallsignInfo(const String &callsign, String &outGrid, String &outCountry,
                             String &outName, String &outEmail, String &outQth, double &outLat, double &outLon, bool &outHasLatLon) {
+  qrzEnsureCache();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+
+  // Guard pamieci - patrz ensureQrzSession(): TLS przy niskim heapie
+  // crashuje w mbedtls zamiast zwrocic blad.
+  if (ESP.getFreeHeap() < 55000) {
     return false;
   }
 
@@ -17220,7 +22317,8 @@ bool fetchHamDbCallsignInfo(const String &callsign, String &outGrid, String &out
 
   // Cache najpierw (wspolny bufor qrzCache).
   unsigned long now = millis();
-  for (int i = 0; i < QRZ_CACHE_SIZE; i++) {
+  if (!qrzBypassCache) {
+for (int i = 0; i < QRZ_CACHE_SIZE; i++) {
     if (qrzCache[i].callsign == call && (now - qrzCache[i].fetchedAtMs) < QRZ_CACHE_TTL_MS) {
       outGrid = qrzCache[i].grid;
       outCountry = qrzCache[i].country;
@@ -17232,14 +22330,15 @@ bool fetchHamDbCallsignInfo(const String &callsign, String &outGrid, String &out
       outHasLatLon = qrzCache[i].hasLatLon;
       return (outGrid.length() > 0 || outCountry.length() > 0 || outName.length() > 0);
     }
-  }
+  }}
+
 
   // HamDB wymaga http (Cloudflare robi 302 na /v1/...); HTTPClient nie podaza
   // za przekierowaniem na innym hoscie, wiec uzywamy docelowego URL od razu.
   String url = "http://api.hamdb.org/v1/" + call + "/json/esp32hamclock";
   WiFiClient hamdbClient;
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(4000);
   http.begin(hamdbClient, url);
   int code = http.GET();
   if (code != 200) {
@@ -17332,7 +22431,14 @@ bool fetchHamDbCallsignInfo(const String &callsign, String &outGrid, String &out
 // ========== CALLOOK.INFO API (Free alternative to QRZ) ==========
 bool fetchCallookCallsignInfo(const String &callsign, String &outGrid, String &outCountry,
                                String &outName, String &outEmail, String &outQth, double &outLat, double &outLon, bool &outHasLatLon) {
+  qrzEnsureCache();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+
+  // Guard pamieci - patrz ensureQrzSession(): TLS przy niskim heapie
+  // crashuje w mbedtls zamiast zwrocic blad.
+  if (ESP.getFreeHeap() < 55000) {
     return false;
   }
 
@@ -17352,7 +22458,8 @@ bool fetchCallookCallsignInfo(const String &callsign, String &outGrid, String &o
 
   // Check cache first
   unsigned long now = millis();
-  for (int i = 0; i < QRZ_CACHE_SIZE; i++) {
+  if (!qrzBypassCache) {
+for (int i = 0; i < QRZ_CACHE_SIZE; i++) {
     if (qrzCache[i].callsign == call && (now - qrzCache[i].fetchedAtMs) < QRZ_CACHE_TTL_MS) {
       outGrid = qrzCache[i].grid;
       outCountry = qrzCache[i].country;
@@ -17364,13 +22471,14 @@ bool fetchCallookCallsignInfo(const String &callsign, String &outGrid, String &o
       outHasLatLon = qrzCache[i].hasLatLon;
       return (outGrid.length() > 0 || outCountry.length() > 0 || outName.length() > 0);
     }
-  }
+  }}
+
 
   String url = "https://callook.info/" + call + "/json";
   static WiFiClientSecure callookClient;
   callookClient.setInsecure();
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(4000);
   http.begin(callookClient, url);
   int code = http.GET();
   if (code != 200) {
@@ -17430,13 +22538,22 @@ bool fetchCallookCallsignInfo(const String &callsign, String &outGrid, String &o
     }
   }
 
-  // Get coordinates
+  // Callook w JSON nie podaje lat/lon (tylko gridsquare) - zamien lokator
+  // na wspolrzedne, jak robia to zrodla QRZ.com i HamDB (fix57).
   float lat = doc["location"]["latitude"] | 0.0f;
   float lon = doc["location"]["longitude"] | 0.0f;
   if (lat != 0.0f && lon != 0.0f) {
     outLat = lat;
     outLon = lon;
     outHasLatLon = true;
+  } else if (outGrid.length() >= 4) {
+    double glat = 0.0, glon = 0.0;
+    locatorToLatLon(outGrid, glat, glon);
+    if (glat != 0.0 || glon != 0.0) {
+      outLat = glat;
+      outLon = glon;
+      outHasLatLon = true;
+    }
   }
 
   // Save to cache
@@ -17477,6 +22594,9 @@ bool fetchCallookCallsignInfo(const String &callsign, String &outGrid, String &o
 // ========== HAMQTH.COM API (Free, global) ==========
 // Dodaj mapowanie prefiksu na przybliĹĽony lokalizator
 String getApproximateGridFromCallsign(const String &callsign) {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   if (callsign.length() < 2) return "";
   
   // Mapowanie prefiksĂłw na przybliĹĽone lokatory (centrum kraju)
@@ -17652,7 +22772,14 @@ String getApproximateGridFromCallsign(const String &callsign) {
 
 bool fetchHamQthCallsignInfo(const String &callsign, String &outGrid, String &outCountry,
                                String &outName, String &outEmail, String &outQth, double &outLat, double &outLon, bool &outHasLatLon) {
+  qrzEnsureCache();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+
+  // Guard pamieci - patrz ensureQrzSession(): TLS przy niskim heapie
+  // crashuje w mbedtls zamiast zwrocic blad.
+  if (ESP.getFreeHeap() < 55000) {
     return false;
   }
 
@@ -17691,7 +22818,7 @@ bool fetchHamQthCallsignInfo(const String &callsign, String &outGrid, String &ou
   static WiFiClientSecure hamqthClient;
   hamqthClient.setInsecure();
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(4000);
   http.begin(hamqthClient, url);
   int code = http.GET();
   if (code != 200) {
@@ -17786,8 +22913,16 @@ bool fetchHamQthCallsignInfo(const String &callsign, String &outGrid, String &ou
 
 bool fetchQrzCallsignInfo(const String &callsign, String &outGrid, String &outCountry,
                           String &outName, String &outEmail, String &outQth, double &outLat, double &outLon, bool &outHasLatLon) {
+  qrzEnsureCache();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
     qrzStatus = "QRZ: no wifi";
+    return false;
+  }
+
+  // Guard pamieci - patrz ensureQrzSession(): TLS przy niskim heapie
+  // crashuje w mbedtls zamiast zwrocic blad.
+  if (ESP.getFreeHeap() < 55000) {
+    qrzStatus = "QRZ: low mem";
     return false;
   }
 
@@ -17803,7 +22938,8 @@ bool fetchQrzCallsignInfo(const String &callsign, String &outGrid, String &outCo
   String call = callsign;
   call.toUpperCase();
   unsigned long now = millis();
-  for (int i = 0; i < QRZ_CACHE_SIZE; i++) {
+  if (!qrzBypassCache) {
+for (int i = 0; i < QRZ_CACHE_SIZE; i++) {
     if (qrzCache[i].callsign == call && (now - qrzCache[i].fetchedAtMs) < QRZ_CACHE_TTL_MS) {
       outGrid = qrzCache[i].grid;
       outCountry = qrzCache[i].country;
@@ -17815,7 +22951,8 @@ bool fetchQrzCallsignInfo(const String &callsign, String &outGrid, String &outCo
       outHasLatLon = qrzCache[i].hasLatLon;
       return (outGrid.length() > 0 || outCountry.length() > 0 || outName.length() > 0);
     }
-  }
+  }}
+
 
   String sessionKey;
   if (!ensureQrzSession(sessionKey)) {
@@ -17827,7 +22964,7 @@ bool fetchQrzCallsignInfo(const String &callsign, String &outGrid, String &outCo
   static WiFiClientSecure qrzLookupClient;
   qrzLookupClient.setInsecure();
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(4000);
   http.begin(qrzLookupClient, url);
   int code = http.GET();
   if (code != 200) {
@@ -17848,27 +22985,27 @@ bool fetchQrzCallsignInfo(const String &callsign, String &outGrid, String &outCo
 
   String grid = extractXmlTagValue(body, "grid");
   String country = extractXmlTagValue(body, "country");
-  String name = extractXmlTagValue(body, "name");
-  if (name.length() == 0) {
-    name = extractXmlTagValue(body, "Name");  // Capitalized variant
-  }
-  if (name.length() == 0) {
-    name = extractXmlTagValue(body, "fname");  // First name
-  }
-  if (name.length() == 0) {
-    name = extractXmlTagValue(body, "Fname");  // Capitalized first name
+  // QRZ XML: <fname> = imie, <name> = nazwisko. Laczymy -> "Imie Nazwisko".
+  String firstName = extractXmlTagValue(body, "fname");
+  if (firstName.length() == 0) firstName = extractXmlTagValue(body, "Fname");
+  String lastName = extractXmlTagValue(body, "name");
+  if (lastName.length() == 0) lastName = extractXmlTagValue(body, "Name");
+  String name;
+  if (firstName.length() > 0) {
+    name = firstName;
+    if (lastName.length() > 0) { name += " "; name += lastName; }
+  } else {
+    name = lastName;
   }
   String email = extractXmlTagValue(body, "email");
   if (email.length() == 0) {
     email = extractXmlTagValue(body, "Email");  // Capitalized variant
   }
-  String qth = extractXmlTagValue(body, "qth");
-  if (qth.length() == 0) {
-    qth = extractXmlTagValue(body, "Qth");  // Capitalized variant
-    if (qth.length() == 0) {
-      qth = extractXmlTagValue(body, "QTH");  // All caps variant
-    }
-  }
+  String qth = extractXmlTagValue(body, "qth");   // miasto
+  if (qth.length() == 0) qth = extractXmlTagValue(body, "Qth");
+  if (qth.length() == 0) qth = extractXmlTagValue(body, "QTH");
+  if (qth.length() == 0) qth = extractXmlTagValue(body, "addr2"); // "miasto, stan"
+  if (qth.length() == 0) qth = extractXmlTagValue(body, "addr1"); // ulica
   String latStr = extractXmlTagValue(body, "lat");
   String lonStr = extractXmlTagValue(body, "lon");
   grid.trim();
@@ -17947,9 +23084,19 @@ bool fetchQrzCallsignInfo(const String &callsign, String &outGrid, String &outCo
   return (grid.length() > 0 || country.length() > 0 || name.length() > 0);
 }
 
+// ~2.5 KB DRAM oszczedzone: cache QRZ trzymany w PSRAM (fallback DRAM).
+static void qrzEnsureCache() {
+  if (qrzCache != nullptr) return;
+  qrzCache = (QrzCacheEntry *)heap_caps_calloc(QRZ_CACHE_SIZE, sizeof(QrzCacheEntry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (qrzCache == nullptr) qrzCache = (QrzCacheEntry *)calloc(QRZ_CACHE_SIZE, sizeof(QrzCacheEntry));
+  if (qrzCache == nullptr) return;
+  for (int i = 0; i < QRZ_CACHE_SIZE; i++) new (&qrzCache[i]) QrzCacheEntry();
+}
+
 bool getQrzCacheFresh(const String &callsign, String &outGrid, String &outCountry, String &outName,
                      String &outEmail, String &outQth, double &outLat, double &outLon, bool &outHasLatLon,
                      unsigned long ttlMs, String *outSource = nullptr) {
+  qrzEnsureCache();
   outGrid = "";
   outCountry = "";
   outName = "";
@@ -17981,6 +23128,7 @@ bool getQrzCacheFresh(const String &callsign, String &outGrid, String &outCountr
 
 // Czy w cache jest swiezy wpis negatywny ("API nie zna tego znaku")?
 bool isQrzCacheKnownMissing(const String &callsign, unsigned long ttlMs) {
+  qrzEnsureCache();
   String call = callsign;
   call.toUpperCase();
   unsigned long now = millis();
@@ -17995,6 +23143,7 @@ bool isQrzCacheKnownMissing(const String &callsign, unsigned long ttlMs) {
 
 // Zapisz wpis negatywny (znak nieznany / 404), zeby nie pytac o niego w kolko.
 void writeQrzNegativeCache(const String &callsign) {
+  qrzEnsureCache();
   String call = callsign;
   call.toUpperCase();
   unsigned long now = millis();
@@ -18294,7 +23443,32 @@ String potaCountryFromLocationDesc(const String &desc) {
 
 // Pobierz spoty POTA z publicznego API i uzupeĹ‚nij bufor + kolejkÄ™ QRZ
 bool fetchPotaApi() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) {
+    static unsigned long lastPotaSkipLog = 0;
+    unsigned long nw = millis();
+    if (nw - lastPotaSkipLog > 30000UL) {
+      lastPotaSkipLog = nw;
+      Serial.println("[POTA] skip: NetGuard zajety");
+    }
+    return false;
+  }
   if (!wifiConnected) return false;
+
+  // POTA API to HTTPS z ~40 KB kontekstem mbedTLS. Na starcie (i przy pelnej
+  // liscie aktywnych uslug) heap bywa w okolicy 20-40 KB, a mbedtls wtedy
+  // zwraca -32512 (SSL Memory allocation failed) -> HTTP -1. Nie pchajmy sie
+  // na TLS, dopoki nie ma RAM - poczekamy na nastepny cykl (180s interwal).
+  if (ESP.getFreeHeap() < 60000) {
+    static unsigned long lastPotaHeapLog = 0;
+    unsigned long hw = millis();
+    if (hw - lastPotaHeapLog > 30000UL) {
+      lastPotaHeapLog = hw;
+      Serial.printf("[POTA] skip: free heap=%d < 60000\n", ESP.getFreeHeap());
+    }
+    return false;
+  }
   auto decodeToSpots = [&](JsonDocument &doc) -> bool {
     JsonArray arr;
     if (doc.is<JsonArray>()) {
@@ -18306,6 +23480,8 @@ bool fetchPotaApi() {
       return false;
     }
 
+    // fix54: pelne odswiezenie potaSpots pod mutexem (UI_Task czyta te tablice).
+    lockDxSpots();
     potaSpotCount = 0;
     for (JsonObject spot : arr) {
       if (potaSpotCount >= MAX_POTA_SPOTS) break;
@@ -18379,13 +23555,14 @@ bool fetchPotaApi() {
         enqueueQrzLookup(s.callsign);
       }
     }
+    unlockDxSpots();
     return potaSpotCount > 0;
   };
 
   static WiFiClientSecure potaClient;
   potaClient.setInsecure();
   HTTPClient http;
-  http.setTimeout(15000);
+  http.setTimeout(5000);
   if (!http.begin(potaClient, potaApiUrl)) {
     Serial.println("[POTA] http.begin failed");
     return false;
@@ -18479,6 +23656,9 @@ bool fetchPotaApi() {
   }
 
   // Posortuj malejÄ…co po czasie (ISO string porĂłwnuje siÄ™ leksykograficznie poprawnie)
+  // fix54: sortowanie pod mutexem - wymiana DXSpot (z String-ami) w tle
+  // czytanej tablicy bez mutexa korumpowala sterte.
+  lockDxSpots();
   for (int i = 0; i < potaSpotCount - 1; i++) {
     for (int j = i + 1; j < potaSpotCount; j++) {
       if (potaSpots[j].time > potaSpots[i].time) {
@@ -18488,6 +23668,7 @@ bool fetchPotaApi() {
       }
     }
   }
+  unlockDxSpots();
 
   return potaSpotCount > 0;
 }
@@ -18506,6 +23687,12 @@ void updateSpotsWithQrz(const String &callsign, const String &grid,
                         const String &country, const String &name, double lat, double lon, bool hasLatLon) {
   bool updated = false;
   bool updatedPota = false;
+  // fix54: ochrona przed zapisem do niezainicjowanych tablic (jesli alokacja
+  // PSRAM z jakiegos powodu nie wystapila). StoreProhibited pod niskim adresem
+  // = zapis przez wskaznik NULL + offset pola (EXCVADDR 0x100).
+  if (spots == nullptr || potaSpots == nullptr) {
+    return;
+  }
   if (!userLatLonValid && userLocator.length() >= 4) {
     double tmpLat = 0.0;
     double tmpLon = 0.0;
@@ -18566,6 +23753,11 @@ void updateSpotsWithQrz(const String &callsign, const String &grid,
   }
   unlockDxSpots();
 
+  // fix54: petla po potaSpots tez pod mutexem. UI_Task (rdzen 1, prio 2) moze
+  // wywlaszczyc loopTask w trakcie przypisania String-a (in-place realloc/free);
+  // odczyt polowicznie zaaktualizowanego String-a przez UI_Task korumpowal
+  // sterte -> panika StoreProhibited (EXCVADDR 0x100) zaraz po look-upie QRZ.
+  lockDxSpots();
   for (int i = 0; i < potaSpotCount; i++) {
     if (!potaSpots[i].callsign.equalsIgnoreCase(callsign)) {
       continue;
@@ -18612,6 +23804,7 @@ void updateSpotsWithQrz(const String &callsign, const String &grid,
       updatedPota = true;
     }
   }
+  unlockDxSpots();
 
   if (updated) {
 #ifdef ENABLE_TFT_DISPLAY
@@ -18626,6 +23819,9 @@ void updateSpotsWithQrz(const String &callsign, const String &grid,
 }
 
 bool fetchQrzRawXml(const String &callsign, String &body) {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
     qrzStatus = "QRZ: no wifi";
     return false;
@@ -18640,7 +23836,7 @@ bool fetchQrzRawXml(const String &callsign, String &body) {
   static WiFiClientSecure qrzRawClient;
   qrzRawClient.setInsecure();
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(4000);
   http.begin(qrzRawClient, url);
   int code = http.GET();
   if (code != 200) {
@@ -19098,6 +24294,7 @@ void addSpot(DXSpot spot) {
   
   // Dodaj nowy spot na poczÄ‚â€žĂ˘â‚¬Â¦tku
   spots[0] = spot;
+  lastDxActivityMs = millis();
   
   LOGV_PRINT("[SPOT] addSpot END, nowy spotCount=");
   LOGV_PRINTLN(spotCount);
@@ -19107,6 +24304,9 @@ void addSpot(DXSpot spot) {
 
 void addPotaSpot(DXSpot spot) {
   compactDxSpotStrings(spot);
+  // fix54: przesuwanie/aktualizacja potaSpots pod mutexem (UI_Task czyta te
+  // tablice bezposrednio; wyscig na String-ach = korupcja sterty).
+  lockDxSpots();
   if (potaSpotCount < MAX_POTA_SPOTS) {
     potaSpotCount++;
   }
@@ -19116,10 +24316,13 @@ void addPotaSpot(DXSpot spot) {
   }
 
   potaSpots[0] = spot;
+  unlockDxSpots();
 }
 
 void addHamalertSpot(DXSpot spot) {
   compactDxSpotStrings(spot);
+  // fix54: analogicznie jak addPotaSpot - hamalertSpots tez pod mutexem.
+  lockDxSpots();
   if (hamalertSpotCount < MAX_POTA_SPOTS) {
     hamalertSpotCount++;
   }
@@ -19129,6 +24332,13 @@ void addHamalertSpot(DXSpot spot) {
   }
 
   hamalertSpots[0] = spot;
+  unlockDxSpots();
+}
+
+void clearHamalertSpots() {
+  lockDxSpots();
+  hamalertSpotCount = 0;
+  unlockDxSpots();
 }
 
 bool parseHamalertJsonSpot(const String &line, DXSpot &spot) {
@@ -19749,6 +24959,15 @@ static bool isAprsAlertCallMatch(const String &watchedToken, const String &incom
     return incoming.startsWith(withSsidPrefix);
   }
 
+  // Golу base-call bez SSID (np. "SP9TNV") obejmuje takze wszystkie warianty
+  // z SSID (SP9TNV-7, SP9TNV-9...). Jawne podanie SSID pozostaje scisle.
+  if (watched.indexOf('-') < 0) {
+    if (incoming.equals(watched)) {
+      return true;
+    }
+    return incoming.startsWith(watched + "-");
+  }
+
   return watched.equals(incoming);
 }
 
@@ -19816,7 +25035,16 @@ static bool isAprsMobileSsid7or9(const String &incomingCallsign) {
   return ssid.equals("7") || ssid.equals("9");
 }
 
+static void aprsCooldownEnsure() {
+  if (aprsAlertCooldown != nullptr) return;
+  aprsAlertCooldown = (AprsAlertCooldownEntry *)heap_caps_calloc(MAX_APRS_STATIONS, sizeof(AprsAlertCooldownEntry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (aprsAlertCooldown == nullptr) aprsAlertCooldown = (AprsAlertCooldownEntry *)calloc(MAX_APRS_STATIONS, sizeof(AprsAlertCooldownEntry));
+  if (aprsAlertCooldown == nullptr) return;
+  for (int i = 0; i < MAX_APRS_STATIONS; i++) new (&aprsAlertCooldown[i]) AprsAlertCooldownEntry();
+}
+
 static void resetAprsAlertCooldownState() {
+  aprsCooldownEnsure();
   for (int i = 0; i < MAX_APRS_STATIONS; i++) {
     aprsAlertCooldown[i].callsign = "";
     aprsAlertCooldown[i].lastAlertMs = 0;
@@ -19825,6 +25053,7 @@ static void resetAprsAlertCooldownState() {
 }
 
 static bool shouldTriggerAprsAlert(const APRSStation &station) {
+  aprsCooldownEnsure();
   // Blokada znakow: jesli znak jest na liscie blokad, nigdy nie alarmuj.
   if (isAprsCallsignBlockedForAlert(station.callsign)) {
     return false;
@@ -19898,6 +25127,76 @@ bool isAprsTxCallValid(const String &call) {
     c = c.substring(0, dash);
   }
   return c.length() > 0 && c != "NOCALL";
+}
+
+// Wysyla wiadomosc APRS (Message) do podanego znaku przez APRS-IS.
+// Format: CALL>APRS,TCPIP*::DSTCALL   :tresc{msgid
+// DST to docelowy znak (moze zawierac SSID). Zwraca true gdy wyslano.
+bool sendAprsMessage(const String &dstRaw, const String &message) {
+  // Gdy TNC-KISS (LoRa) jest aktywny, wiadomosc leci przez radio zamiast APRS-IS.
+  if (aprsKissEnabled) {
+    return kissSendAprsMessage(dstRaw, message);
+  }
+  if (!aprsConnected || !aprsClient.connected() || !aprsLoginSent) {
+    Serial.println("[APRS] TX wiadomosci pominiete - brak polaczenia APRS-IS");
+    return false;
+  }
+  String dst = dstRaw;
+  dst.trim();
+  dst.toUpperCase();
+  if (dst.length() == 0 || !isAprsTxCallValid(dst)) {
+    Serial.println("[APRS] TX wiadomosci - nieprawidlowy adresat");
+    return false;
+  }
+  String txCallsign = getAprsTxCallsignWithSsid();
+  txCallsign.trim();
+  if (!isAprsTxCallValid(txCallsign)) {
+    Serial.println("[APRS] TX wiadomosci - ustaw znak w konfiguracji APRS");
+    return false;
+  }
+  txCallsign.toUpperCase();
+
+  // Obetnij tresc do 67 znakow (max dla ramki wiadomosci APRS) i usun
+  // niedozwolone znaki (tylko drukowalne ASCII).
+  String text = message;
+  text.replace("\r", " ");
+  text.replace("\n", " ");
+  String clean = "";
+  for (size_t i = 0; i < text.length(); i++) {
+    char c = text.charAt(i);
+    if (c >= 32 && c <= 126) clean += c;
+    if (clean.length() >= 67) break;
+  }
+
+  // APRS-IS doda msgid (licznik), jesli go podamy; inaczej rozglasza bez id.
+  static uint16_t aprsMsgSeq = 1;
+  String frame = txCallsign + ">" + aprsToCall + ",TCPIP*::";
+  frame += dst;
+  if (dst.indexOf('-') < 0) frame += "-0";   // cel z SSID, wymagany przez APRS-IS
+  frame += "   :";                            // separator
+  frame += clean;
+  // APRS-IS message: {NNN - identyfikator wiadomosci (3 cyfry), aby odbiorca
+  // mogl wyslac ACK/DACK. Generujemy sekwencyjnie.
+  frame += "{";
+  if (aprsMsgSeq > 999) aprsMsgSeq = 1;
+  frame += String(aprsMsgSeq);
+  aprsMsgSeq++;
+
+  aprsClient.println(frame);
+  Serial.print("[APRS] TX wiadomosc: ");
+  Serial.println(frame);
+  aprsHistoryAdd(false, dst, clean);
+  return true;
+}
+
+// Wysyla wiadomosc APRS z odpowiedzia (tekst uzytkownika) do stacji.
+// Uzywana z UI dotykowego (ekran APRS-IS). Jest to wlasciwa "odpowiedz" na
+// ramke APRS - wywoluje ja handler dotyku (nie musi byc w petli).
+void sendAprsReplyMessage(const String &dst, const String &reply) {
+  if (sendAprsMessage(dst, reply)) {
+    // Krotkie potwierdzenie dzwiekowe.
+    if (enableBuzzerAlert) aprsBeepPlayForStation(APRSStation{});
+  }
 }
 
 // Walidacja masek filtrow APRS po uruchomieniu (i po zapisie z WWW). Sprawdza,
@@ -20125,6 +25424,86 @@ void kissSendBeacon() {
   Serial.printf("[KISS] TX beacon AX.25 (%u B), path=%s\n", (unsigned)len, aprsKissPath.c_str());
 }
 
+// Buduje pelna ramke AX.25 wiadomosci APRS (message): dest=adresat,
+// src=moj znak, digipeatery z aprsKissPath, info=::DEST:tresc{id
+static size_t buildAx25MessageFrame(const String &dstRaw, const String &text,
+                                    uint8_t *buf, size_t bufMax) {
+  String srcCall = getAprsBaseCallsign();
+  if (!isAprsTxCallValid(srcCall)) return 0;
+
+  String pathParts[8];
+  int pathCount = 0;
+  {
+    String p = aprsKissPath;
+    p.trim();
+    int start = 0;
+    while (start <= (int)p.length() && pathCount < 8) {
+      int comma = p.indexOf(',', start);
+      int end = (comma >= 0) ? comma : p.length();
+      String seg = p.substring(start, end);
+      seg.trim();
+      if (seg.length() > 0) pathParts[pathCount++] = seg;
+      if (comma < 0) break;
+      start = comma + 1;
+    }
+  }
+
+  size_t pos = 0;
+  // W wiadomosciach APRS destination (AX.25 to-call) to docelowy znak stacji,
+  // a nie TOCALL - wiec uzyjemy adresatu.
+  ax25AppendAddress(buf, pos, dstRaw, 0, false);
+  ax25AppendAddress(buf, pos, srcCall, aprsSsid, pathCount == 0);
+  for (int i = 0; i < pathCount; i++) {
+    String seg = pathParts[i];
+    int ssid = 0;
+    int dash = seg.indexOf('-');
+    if (dash > 0) { ssid = seg.substring(dash + 1).toInt(); seg = seg.substring(0, dash); }
+    if (ssid < 0) ssid = 0; if (ssid > 15) ssid = 15;
+    ax25AppendAddress(buf, pos, seg, ssid, (i == pathCount - 1));
+  }
+  buf[pos++] = 0x03;  // Control (UI)
+  buf[pos++] = 0xF0;  // PID (no layer 3)
+
+  String info = "::" + dstRaw + "   :" + text;
+  for (size_t i = 0; i < info.length() && pos < bufMax - 1; i++) {
+    buf[pos++] = (uint8_t)info.charAt(i);
+  }
+  return pos;
+}
+
+// Wysyla wiadomosc APRS (message) przez TNC-KISS (LoRa).
+bool kissSendAprsMessage(const String &dstRaw, const String &message) {
+  if (!aprsKissEnabled || !aprsKissClient.connected()) {
+    Serial.println("[KISS] TX wiadomosci pominiete - brak polaczenia TNC");
+    return false;
+  }
+  String dst = dstRaw;
+  dst.trim();
+  dst.toUpperCase();
+  if (dst.length() == 0 || !isAprsTxCallValid(dst)) {
+    Serial.println("[KISS] TX wiadomosci - nieprawidlowy adresat");
+    return false;
+  }
+  String txCallsign = getAprsBaseCallsign();
+  if (!isAprsTxCallValid(txCallsign)) {
+    Serial.println("[KISS] TX wiadomosci - ustaw znak w konfiguracji APRS");
+    return false;
+  }
+  String clean = message;
+  clean.replace("\r", " ");
+  clean.replace("\n", " ");
+  if (clean.length() > 67) clean = clean.substring(0, 67);
+
+  uint8_t frame[340];
+  size_t len = buildAx25MessageFrame(dst, clean, frame, sizeof(frame));
+  if (len == 0) return false;
+  kissSendDataFrame(frame, len);
+  aprsKissLastTxMs = millis();
+  Serial.printf("[KISS] TX wiadomosc AX.25 (%u B) do %s\n", (unsigned)len, dst.c_str());
+  aprsHistoryAdd(false, dst, clean);
+  return true;
+}
+
 // Sekwencja startowa KISS: KISS ON po 30 s od polaczenia, RESTART 1 s pozniej.
 void kissHandleStartupSequence() {
   if (!aprsKissEnabled || !aprsKissClient.connected() || aprsKissConnectMs == 0) return;
@@ -20221,11 +25600,25 @@ static void kissDecodeAx25Frame(const uint8_t *frame, size_t len) {
   APRSStation station;
   if (parseAPRSFrame(tnc2Line, station)) {
     addAPRSStation(station);
+
+    // Wiadomosc APRS (format ::) - zapisz do historii B3 (takze z TNC-KISS).
+    int msgDoubleColon = tnc2Line.indexOf("::");
+    if (msgDoubleColon > 0) {
+      String addr = tnc2Line.substring(msgDoubleColon + 2);
+      int textSep = addr.indexOf(':');
+      String dstAddr = (textSep >= 0) ? addr.substring(0, textSep) : addr;
+      String text = (textSep >= 0) ? addr.substring(textSep + 1) : "";
+      dstAddr.trim();
+      text.trim();
+      if (text.endsWith("{")) text = text.substring(0, text.length() - 1);
+      aprsHistoryAdd(true, station.callsign, text.length() > 0 ? text : dstAddr);
+    }
+
     if (aprsAlertEnabled && shouldTriggerAprsAlert(station)) {
-      triggerAprsRgbLedAlert();
+      triggerAprsRgbLedAlert(station);
 #ifdef ENABLE_TFT_DISPLAY
       portENTER_CRITICAL(&aprsAlertPendingMux);
-      aprsAlertPendingStation = station;
+      aprsStationCopy(aprsAlertPendingStation, station);
       aprsAlertDrawPending = true;
       portEXIT_CRITICAL(&aprsAlertPendingMux);
 #endif
@@ -20611,18 +26004,274 @@ bool parseAPRSFrame(String line, APRSStation &station) {
   return true;
 }
 
+// Dopisz wiadomosc APRS do historii (RX lub TX). Pojemnik kolowy.
+static void aprsHistoryEnsure() {
+  if (aprsMsgHistory != nullptr) return;
+  aprsMsgHistory = (AprsMsgHistoryEntry *)heap_caps_calloc(APRSA_MSG_HISTORY_MAX, sizeof(AprsMsgHistoryEntry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (aprsMsgHistory == nullptr) aprsMsgHistory = (AprsMsgHistoryEntry *)calloc(APRSA_MSG_HISTORY_MAX, sizeof(AprsMsgHistoryEntry));
+  if (aprsMsgHistory == nullptr) return;
+  for (int i = 0; i < APRSA_MSG_HISTORY_MAX; i++) new (&aprsMsgHistory[i]) AprsMsgHistoryEntry();
+}
+
+void aprsHistoryAdd(bool rx, const String &callsign, const String &text) {
+  aprsHistoryEnsure();
+  // fix54: pod mutexem - drawAprsHistoryScreen (UI_Task) czyta te wpisy.
+  lockAprsHistory();
+  const int idx = aprsMsgHistoryWrite;
+  aprsMsgHistory[idx].rx = rx;
+  aprsMsgHistory[idx].callsign = callsign;
+  aprsMsgHistory[idx].text = text;
+  aprsMsgHistory[idx].whenMs = millis();
+  aprsMsgHistory[idx].whenUnix = time(nullptr);
+  aprsMsgHistoryWrite = (idx + 1) % APRSA_MSG_HISTORY_MAX;
+  if (aprsMsgHistoryHead < APRSA_MSG_HISTORY_MAX) aprsMsgHistoryHead++;
+  unlockAprsHistory();
+  // Oznacz do zapisu w NVS (trwala historia rozmowy).
+  aprsHistoryDirty = true;
+  aprsHistoryDirtyMs = millis();
+}
+
+// ================== TRWA£A HISTORIA APRS (NVS) ==================
+// Historia rozmów (RX/TX) jest zapisywana w NVS, żeby przetrwała restart ESP.
+// Wpisy starsze niż 30 dni są usuwane automatycznie przy odczycie/zapisie.
+// Wpis w NVS: klucz "aprs_hist_<i>" (string "rx|unix|callsign|text"), gdzie
+// i to pozycja w kolejności chronologicznej (0 = najstarszy wpis).
+
+#define APRS_HISTORY_MONTH_DAYS 30
+#define APRS_HISTORY_MONTH_SECS (APRS_HISTORY_MONTH_DAYS * 86400L)
+
+const char APRS_HISTORY_NVS_COUNT[] = "aprs_hist_n";
+const char APRS_HISTORY_NVS_PREFIX[] = "aprs_hist_";
+
+// Serializuje pojedynczy wpis do stringa NVS.
+static String aprsHistoryEntryToString(const AprsMsgHistoryEntry &e) {
+  String s;
+  s.reserve(2 + e.callsign.length() + e.text.length() + 24);
+  s += (e.rx ? "1" : "0");
+  s += (char)0x1F;
+  s += String((long long)e.whenUnix);
+  s += (char)0x1F;
+  s += e.callsign;
+  s += (char)0x1F;
+  s += e.text;
+  return s;
+}
+
+// Parsuje stringa NVS z powrotem na wpis. Zwraca false gdy uszkodzony.
+static bool aprsHistoryEntryFromString(const String &s, AprsMsgHistoryEntry &e) {
+  const char sep = (char)0x1F;
+  int p1 = s.indexOf(sep);
+  if (p1 < 0) return false;
+  int p2 = s.indexOf(sep, p1 + 1);
+  if (p2 < 0) return false;
+  int p3 = s.indexOf(sep, p2 + 1);
+  if (p3 < 0) return false;
+  String rxStr = s.substring(0, p1);
+  String unixStr = s.substring(p1 + 1, p2);
+  String call = s.substring(p2 + 1, p3);
+  String text = s.substring(p3 + 1);
+  e.rx = (rxStr == "1");
+  e.callsign = call;
+  e.text = text;
+  e.whenUnix = (time_t)strtoll(unixStr.c_str(), nullptr, 10);
+  e.whenMs = millis();
+  return true;
+}
+
+// GLEBOKA kopia wpisu (String przez operator=). NIGDY nie uzywac przypisania
+// calej struktury przez "=" - Arduino String nie jest trivially copyable,
+// wiec bitowe skopiowanie pol String (wskaznik/dlugosc) powoduje wspoldzielenie
+// bufora i zapis do zwolnionej pamieci (panika String::copy / StoreProhibited).
+static void aprsHistoryEntryCopy(AprsMsgHistoryEntry &dst, const AprsMsgHistoryEntry &src) {
+  dst.rx = src.rx;
+  dst.callsign = src.callsign;   // deep copy (String operator=)
+  dst.text = src.text;           // deep copy
+  dst.whenMs = src.whenMs;
+  dst.whenUnix = src.whenUnix;
+}
+
+// Zapisuje caĹ‚a historiÄ™ do NVS (od najstarszego do najnowszego).
+void aprsHistorySaveToNvs() {
+  if (preferences == nullptr) {
+    preferences = new Preferences();
+  }
+  preferences->begin("dxcluster", false);
+
+  // Najpierw usuĹ„ stare klucze, ale TYLKO te ktĂłre istnieja (bezpieczny zakres
+  // 0..oldN-1). Kasowanie nieistniejÄ…cych kluczy (cale APRSA_MSG_HISTORY_MAX)
+  // wywoĹ‚ywalo w logu ESP "nvs_erase_key: NOT_FOUND" dla aprs_hist_*.
+  int oldN = preferences->getInt(APRS_HISTORY_NVS_COUNT, 0);
+  if (oldN > APRSA_MSG_HISTORY_MAX) oldN = APRSA_MSG_HISTORY_MAX;
+  for (int i = 0; i < oldN; i++) {
+    char key[24];
+    snprintf(key, sizeof(key), "%s%d", APRS_HISTORY_NVS_PREFIX, i);
+    preferences->remove(key);
+  }
+
+  // Zbuduj uporzÄ…dkowany wektor (od najstarszego do najnowszego).
+  AprsMsgHistoryEntry linear[APRSA_MSG_HISTORY_MAX];
+  int linearCount = 0;
+  // fix54: pod mutexem - aprsMsgHistory[] moze byc rysowana przez UI_Task.
+  lockAprsHistory();
+  for (int i = aprsMsgHistoryHead - 1; i >= 0; i--) {
+    const int idx = (aprsMsgHistoryWrite - 1 - i + APRSA_MSG_HISTORY_MAX * 10) % APRSA_MSG_HISTORY_MAX;
+    if (idx < 0 || idx >= APRSA_MSG_HISTORY_MAX) continue;
+    aprsHistoryEntryCopy(linear[linearCount], aprsMsgHistory[idx]);
+    linearCount++;
+  }
+  unlockAprsHistory();
+
+  // Przytnij starsze niĹĽ miesiÄ…c (jeĹ›li mamy waĹĽny czas unix).
+  time_t cutoff = (time_t)0;
+  time_t nowUnix = time(nullptr);
+  if (nowUnix > 1000000000L) cutoff = nowUnix - APRS_HISTORY_MONTH_SECS;
+  int keepCount = 0;
+  if (cutoff != 0) {
+    for (int i = 0; i < linearCount; i++) {
+      if (linear[i].whenUnix < cutoff) continue; // za stare - pomin
+      aprsHistoryEntryCopy(linear[keepCount], linear[i]);
+      keepCount++;
+    }
+  } else {
+    keepCount = linearCount;
+  }
+
+  preferences->putInt(APRS_HISTORY_NVS_COUNT, keepCount);
+
+  // Trzymamy kolejkÄ™ koĹ‚owÄ…: najnowszy w zapisie (aprsMsgHistoryWrite-1),
+  // najstarszy pod (write-head). Po zapisie przebudowujemy tablicÄ™ tak,
+  // by odzyskaÄ‡ spĂłjnoĹ›Ä‡ head/write.
+  if (keepCount > 0) {
+    for (int i = 0; i < keepCount; i++) {
+      char key[24];
+      snprintf(key, sizeof(key), "%s%d", APRS_HISTORY_NVS_PREFIX, i);
+      preferences->putString(key, aprsHistoryEntryToString(linear[i]));
+    }
+  }
+
+  // Zaktualizuj wewnÄ™trznÄ… tablicÄ™ po przyciÄ™ciu (jeĹ›li coĹ› wypadĹ‚o).
+  // fix54: pod mutexem - zapisy do aprsMsgHistory[] (UI_Task moze rysowac).
+  if (keepCount != aprsMsgHistoryHead) {
+    lockAprsHistory();
+    for (int i = 0; i < keepCount; i++) {
+      aprsHistoryEntryCopy(aprsMsgHistory[i], linear[i]);
+    }
+    for (int i = keepCount; i < APRSA_MSG_HISTORY_MAX; i++) {
+      aprsMsgHistory[i].callsign = "";
+      aprsMsgHistory[i].text = "";
+      aprsMsgHistory[i].rx = false;
+      aprsMsgHistory[i].whenMs = 0;
+      aprsMsgHistory[i].whenUnix = 0;
+    }
+    aprsMsgHistoryHead = keepCount;
+    unlockAprsHistory();
+    aprsMsgHistoryWrite = keepCount;  // nastÄ™pny zapis po ostatnim (nie koĹ‚owo, dopĂłki nie zapĹ‚ni się)
+  }
+
+  preferences->end();
+}
+
+// Wczytuje historiÄ™ z NVS (przy starcie ESP).
+void aprsHistoryLoadFromNvs() {
+  aprsHistoryEnsure();
+  if (preferences == nullptr) {
+    preferences = new Preferences();
+  }
+  preferences->begin("dxcluster", true);  // tylko do odczytu
+
+  int n = preferences->getInt(APRS_HISTORY_NVS_COUNT, 0);
+  if (n < 0) n = 0;
+  if (n > APRSA_MSG_HISTORY_MAX) n = APRSA_MSG_HISTORY_MAX;
+
+  AprsMsgHistoryEntry linear[APRSA_MSG_HISTORY_MAX];
+  int linearCount = 0;
+  for (int i = 0; i < n; i++) {
+    char key[24];
+    snprintf(key, sizeof(key), "%s%d", APRS_HISTORY_NVS_PREFIX, i);
+    String s = preferences->getString(key, "");
+    if (s.length() == 0) continue;
+    AprsMsgHistoryEntry e;
+    if (!aprsHistoryEntryFromString(s, e)) continue;
+    aprsHistoryEntryCopy(linear[linearCount], e);
+    linearCount++;
+  }
+
+  // UsuĹ„ wpisy starsze niĹĽ miesiÄ…c (jeĹ›li czas unix wiarygodny).
+  time_t cutoff = (time_t)0;
+  time_t nowUnix = time(nullptr);
+  if (nowUnix > 1000000000L) cutoff = nowUnix - APRS_HISTORY_MONTH_SECS;
+  int keepCount = 0;
+  if (cutoff != 0) {
+    for (int i = 0; i < linearCount; i++) {
+      if (linear[i].whenUnix < cutoff) continue;
+      aprsHistoryEntryCopy(linear[keepCount], linear[i]);
+      keepCount++;
+    }
+  } else {
+    keepCount = linearCount;
+  }
+
+  // WypeĹ‚nij tablicÄ™ (najnowszy na koĹ„cu, write=head).
+  for (int i = 0; i < keepCount; i++) {
+    aprsHistoryEntryCopy(aprsMsgHistory[i], linear[i]);
+    aprsMsgHistory[i].whenMs = millis();  // monotoniczny czas "teraz" - tylko do sortowania w UI
+  }
+  for (int i = keepCount; i < APRSA_MSG_HISTORY_MAX; i++) {
+    aprsMsgHistory[i].rx = false;
+    aprsMsgHistory[i].callsign = "";
+    aprsMsgHistory[i].text = "";
+    aprsMsgHistory[i].whenMs = 0;
+    aprsMsgHistory[i].whenUnix = 0;
+  }
+  aprsMsgHistoryHead = keepCount;
+  aprsMsgHistoryWrite = keepCount;
+
+  // JeĹ›li przyciÄ™liĹ›my coĹ›, podbij wersjÄ™ w NVS.
+  if (keepCount != n) {
+    preferences->end();
+    aprsHistorySaveToNvs();
+  } else {
+    preferences->end();
+  }
+
+  Serial.printf("[APRS-HIST] Zaladowano %d wpisow historii z NVS\n", keepCount);
+}
+
+// Automatyczny zapis z debounce - woĹ‚ane z loop().
+void aprsHistoryAutoSaveIfNeeded() {
+  if (aprsHistoryDirty && (millis() - aprsHistoryDirtyMs >= 3000)) {
+    aprsHistoryDirty = false;
+    aprsHistorySaveToNvs();
+  }
+}
+
 // Dodaj nowÄ‚â€žĂ˘â‚¬Â¦ stacjÄ‚â€žĂ˘â€žË APRS do tablicy (bez duplikatĂ„â€šĹ‚w - aktualizuje istniejÄ‚â€žĂ˘â‚¬Â¦ce)
-void addAPRSStation(APRSStation station) {
-  compactAprsStationStrings(station);
+static void aprsEnsureStations() {
+  if (aprsStations != nullptr) return;
+  aprsStations = (APRSStation *)heap_caps_calloc(MAX_APRS_STATIONS, sizeof(APRSStation), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (aprsStations == nullptr) aprsStations = (APRSStation *)calloc(MAX_APRS_STATIONS, sizeof(APRSStation));
+  if (aprsStations == nullptr) return;
+  for (int i = 0; i < MAX_APRS_STATIONS; i++) new (&aprsStations[i]) APRSStation();
+}
+
+void addAPRSStation(const APRSStation &station) {
+  aprsEnsureStations();
+  // Kopia robocza przez GLEBOKA kope (nie "=" na struct - to shallow copy
+  // Stringow, ktory po zniszczeniu parametru zwalnial bufory oryginalu!
+  // Poprzednio "APRSStation station" (by-value) powodowal StoreProhibited
+  // w aprsHistoryAdd zaraz po addAPRSStation).
+  APRSStation s;
+  aprsStationCopy(s, station);
+  compactAprsStationStrings(s);
   LOGV_PRINT("[APRS] addAPRSStation: ");
-  LOGV_PRINT(station.callsign);
-  if (station.hasLatLon) {
+  LOGV_PRINT(s.callsign);
+  if (s.hasLatLon) {
     LOGV_PRINT(" @ ");
-    if (LOG_VERBOSE) Serial.print(station.lat, 4);
+    if (LOG_VERBOSE) Serial.print(s.lat, 4);
     LOGV_PRINT(",");
-    if (LOG_VERBOSE) Serial.print(station.lon, 4);
+    if (LOG_VERBOSE) Serial.print(s.lon, 4);
     LOGV_PRINT(" (");
-    if (LOG_VERBOSE) Serial.print(station.distance, 1);
+    if (LOG_VERBOSE) Serial.print(s.distance, 1);
     LOGV_PRINT(" km)");
   }
   LOGV_PRINTLN();
@@ -20630,7 +26279,7 @@ void addAPRSStation(APRSStation station) {
   // SprawdĂ„Ä…ÄąĹş czy stacja juĂ„Ä…Ă„Ëť istnieje (po callsign)
   int existingIndex = -1;
   for (int i = 0; i < aprsStationCount; i++) {
-    if (aprsStations[i].callsign.equalsIgnoreCase(station.callsign)) {
+    if (aprsStations[i].callsign.equalsIgnoreCase(s.callsign)) {
       existingIndex = i;
       break;
     }
@@ -20639,10 +26288,10 @@ void addAPRSStation(APRSStation station) {
   if (existingIndex >= 0) {
     // Stacja juĂ„Ä…Ă„Ëť istnieje - usuĂ„Ä…Ă˘â‚¬Ĺľ jÄ‚â€žĂ˘â‚¬Â¦ z obecnej pozycji
     for (int i = existingIndex; i > 0; i--) {
-      aprsStations[i] = aprsStations[i - 1];
+      aprsStationCopy(aprsStations[i], aprsStations[i - 1]);
     }
     // Zaktualizuj dane stacji (nowy czas, pozycja, itp.)
-    aprsStations[0] = station;
+    aprsStationCopy(aprsStations[0], s);
     LOGV_PRINT("[APRS] Stacja juĂ„Ä…Ă„Ëť istnieje - zaktualizowano na pozycji 0");
   } else {
     // Nowa stacja - dodaj na poczÄ‚â€žĂ˘â‚¬Â¦tku
@@ -20652,11 +26301,11 @@ void addAPRSStation(APRSStation station) {
     
     // PrzesuĂ„Ä…Ă˘â‚¬Ĺľ wszystkie stacje o jeden w dĂ„â€šĹ‚Ă„Ä…Ă˘â‚¬Ĺˇ
     for (int i = MAX_APRS_STATIONS - 1; i > 0; i--) {
-      aprsStations[i] = aprsStations[i - 1];
+      aprsStationCopy(aprsStations[i], aprsStations[i - 1]);
     }
     
     // Dodaj nowÄ‚â€žĂ˘â‚¬Â¦ stacjÄ‚â€žĂ˘â€žË na poczÄ‚â€žĂ˘â‚¬Â¦tku
-    aprsStations[0] = station;
+    aprsStationCopy(aprsStations[0], s);
     LOGV_PRINT("[APRS] Dodano nowÄ‚â€žĂ˘â‚¬Â¦ stacjÄ‚â€žĂ˘â€žË");
   }
   
@@ -20695,15 +26344,40 @@ void handleAPRSData() {
         // Parsuj ramkÄ‚â€žĂ˘â€žË APRS
         APRSStation station;
         if (parseAPRSFrame(line, station)) {
+          // Fix62: monitor APRS-TNC2 (2-liniowy Yaesu) w trybie APRS-IS tez
+          // dostaje pakiety - wczesniej tnc2* ustawial tylko tor KISS, wiec
+          // ekran wisial na "WAITING FOR PACKETS..." mimo naplywajacych danych.
+          int tnc2Colon = line.indexOf(':');
+          if (tnc2Colon > 0) {
+            aprsTnc2LastHeader = line.substring(0, tnc2Colon);
+            aprsTnc2LastInfo = line.substring(tnc2Colon + 1);
+          } else {
+            aprsTnc2LastHeader = line;
+            aprsTnc2LastInfo = "";
+          }
+          aprsTnc2LastMs = millis();
           addAPRSStation(station);
+
+          // Wiadomosc APRS (format ::) - zapisz do historii B3.
+          int msgDoubleColon = line.indexOf("::");
+          if (msgDoubleColon > 0) {
+            String addr = line.substring(msgDoubleColon + 2);
+            int textSep = addr.indexOf(':');
+            String dstAddr = (textSep >= 0) ? addr.substring(0, textSep) : addr;
+            String text = (textSep >= 0) ? addr.substring(textSep + 1) : "";
+            dstAddr.trim();
+            text.trim();
+            if (text.endsWith("{")) text = text.substring(0, text.length() - 1);
+            aprsHistoryAdd(true, station.callsign, text.length() > 0 ? text : dstAddr);
+          }
 
           if (aprsAlertEnabled && shouldTriggerAprsAlert(station)) {
             Serial.print("[APRS ALERT] stacja wykryta opisana w formacie tnc: ");
             Serial.println(line);
-            triggerAprsRgbLedAlert();
+            triggerAprsRgbLedAlert(station);
             #ifdef ENABLE_TFT_DISPLAY
             portENTER_CRITICAL(&aprsAlertPendingMux);
-            aprsAlertPendingStation = station;
+            aprsStationCopy(aprsAlertPendingStation, station);
             aprsAlertDrawPending = true;
             portEXIT_CRITICAL(&aprsAlertPendingMux);
             #endif
@@ -20767,6 +26441,28 @@ static bool apPortalActive() {
   return !wifiConnected && (WiFi.getMode() & WIFI_AP);
 }
 
+// AP rownolegly do polaczenia STA (WIFI_AP_STA) - UKRYTY (hidden=1). Dzieki temu
+// http://192.168.4.1 dziala zawsze (telefon, ktory juz sie polaczyl, moze wejsc
+// bezposrednio), ale po polaczeniu z domowa siecia AP "ESP32-HAM-CLOCK" nie
+// pojawia sie na liscie WIFI. Routery z izolacja klientow (AP isolation) nie
+// blokuja tego, bo polaczenie jest bezposrednie AP<->klient.
+bool startConcurrentAP() {
+  // Z AWSZE wywolujemy softAP() - nie da sie niezawodnie wykryc "czy AP nadaje"
+  // przez softAPIP()/softAPSSID()/getMode(): po connectToWiFi() (WIFI_OFF ->
+  // WIFI_STA) config AP zostaje w sterowniku, ale softAP NIE nadaje. Ponowne
+  // softAP() jest bezpieczne i gwarantuje dzialajacy AP pod http://192.168.4.1.
+  // hidden=1 (4. parametr): po wejsciu w tryb AP+STA siec nie jest widoczna na
+  // liscie telefonu - polacz sie raz recznie (SSID/haslo), potem ESP dba o reszte.
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+  bool apOk = WiFi.softAP(AP_SSID, AP_PASSWORD, 0, 1, 4);  // kanal 0 = dopasuj do STA, ukryty SSID
+  Serial.printf("Concurrent AP (hidden): softAP() = %s\n", apOk ? "OK" : "BLAD");
+  if (apOk) {
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  }
+  return apOk;
+}
+
 // Zwiezla informacja o trybie AP do dolnej belki ekranu zegara.
 // Zwraca false gdy nie jestesmy w AP (nic nie rysujemy).
 bool drawApInfoBanner() {
@@ -20790,7 +26486,11 @@ bool drawApInfoBanner() {
 #endif
 }
 
-void requestRestart(unsigned long delayMs = 1500) {
+void requestRestart(unsigned long delayMs = 1500, const char *source = nullptr) {
+  if (source) {
+    strncpy(diagRestartSource, source, sizeof(diagRestartSource) - 1);
+    diagRestartSource[sizeof(diagRestartSource) - 1] = 0;
+  }
   restartRequested = true;
   restartAtMs = millis() + delayMs;
 }
@@ -20832,11 +26532,27 @@ static void persistWifiChannel() {
 static bool wifiAttemptAtPower(const String &ssid, const String &pass, int channel,
                                const uint8_t *bssid, wifi_power_t power, int timeoutMs) {
   g_lastWifiReason = 0;
+  // Czulosc WiFi: staly odbior (bez beacon-sleep) + pelna moc TX.
+  // BLE usuniete - nie ma juz konfliktu WiFi+BT, wiec mozna pelna moc TX
+  // bez modem sleep. PS MUSI byc ustawione ZANIM WiFi.mode()/esp_wifi_start.
+  esp_wifi_set_ps(WIFI_PS_NONE);
   WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-  delay(200);
-  WiFi.mode(WIFI_STA);
+  bool apWasActive = (WiFi.getMode() & WIFI_AP) != 0;
+  if (apWasActive) {
+    // Zachowaj dzialajace AP "ESP32-HAM-CLOCK" (WIFI_AP_STA) - tylko dodaj STA.
+    // Bez tego laczenie z domowa siecia robilo WiFi.mode(WIFI_OFF)+WIFI_STA i
+    // siec AP znikala na kilkanascie sekund, a telefon tracil polaczenie.
+    // Kanal AP dopasuje sie do kanalu routera (0 = auto), wiec po syncu
+    // telefon widzi siec ponownie (moze byc krotka chwila odswiezenia listy).
+    WiFi.mode(WIFI_AP_STA);
+  } else {
+    WiFi.mode(WIFI_OFF);
+    delay(200);
+    WiFi.mode(WIFI_STA);
+  }
   delay(50);
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20); // HT20 = szerszy zasieg niz HT40
   WiFi.setTxPower(power);
   if (channel > 0 && bssid != nullptr) {
     WiFi.begin(ssid.c_str(), pass.c_str(), channel, (uint8_t *)bssid);
@@ -20849,6 +26565,7 @@ static bool wifiAttemptAtPower(const String &ssid, const String &pass, int chann
   while (WiFi.status() != WL_CONNECTED && (millis() - t0) < (unsigned long)timeoutMs) {
     delay(250);
     yield();
+    drawBootWifiStatus();
     Serial.print(".");
   }
   Serial.println("");
@@ -20946,6 +26663,7 @@ bool connectToWiFi() {
 
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
+    // BLE usuniete - brak konfliktu WiFi+BT; pelne czuwanie (bez beacon-sleep).
     WiFi.setSleep(false);
     // Akceptuj WPA/WPA2/WPA3-mixed i otwarte - domyslne WIFI_AUTH_WPA2_PSK
     // w 2.0.x potrafi odrzucic sieci z mieszana autoryzacja.
@@ -20960,12 +26678,10 @@ bool connectToWiFi() {
     // praktyce; pelna drabinka mocy ponizej tylko gdy szybka proba padnie.
     if (channel > 0) {
       Serial.printf("[WIFI] Szybkie laczenie: kanal=%d\n", channel);
-      // SOFT-START: pierwsza proba na nizszej mocy TX (11 dBm) - mniejszy pik
-      // pradu przy wlaczaniu WiFi, dzieki czemu podswietlenie mniej "siada"
-      // (spadek napiecia) i litery podczas startu nie szarzeja. Pelna moc
-      // pozostaje w drabince ponizej jako fallback.
+      // Pelna moc na poczatku (19.5 dBm) - gdy sygnal jest slaby, taniej jest
+      // od razu nadac z maksymalna sila niz ponawiac na slabszej mocy.
       if (wifiAttemptAtPower(cred.ssid, cred.pass, channel, bssid,
-                             WIFI_POWER_11dBm, 6000)) {
+                             WIFI_POWER_19_5dBm, 9000)) {
         return true;
       }
       Serial.printf("[WIFI] Szybka proba nieudana, reason=%d\n", (int)g_lastWifiReason);
@@ -21069,6 +26785,9 @@ bool connectToWiFi() {
       Serial.println(cred.ssid);
       Serial.print("IP: ");
       Serial.println(WiFi.localIP());
+      // fix31: pokaz DNS nadany przez DHCP - pomaga przy "padaniu" DNS po czasie.
+      Serial.printf("[WIFI] DNS z DHCP: %s / %s\n",
+                    WiFi.dnsIP(0).toString().c_str(), WiFi.dnsIP(1).toString().c_str());
 
       // Aktualizuj wyĂ„Ä…Ă˘â‚¬Ĺźwietlacz TFT z IP STA (jeĂ„Ä…Ă˘â‚¬Ĺźli jesteĂ„Ä…Ă˘â‚¬Ĺźmy na ekranie 1)
 #ifdef ENABLE_TFT_DISPLAY
@@ -21092,6 +26811,7 @@ bool connectToWiFi() {
 void connectToCluster();
 void connectToPotaCluster();
 void updateNTPTime();
+static void clusterConnectBgTask(void *param);   // task tla laczacy z DX Cluster
 void wifiReconfigure() {
   Serial.println("[WIFI] Rekonfiguracja w locie...");
   bool apActive = (WiFi.getMode() & WIFI_AP) != 0;
@@ -21108,10 +26828,11 @@ void wifiReconfigure() {
   if (connectToWiFi()) {
     Serial.println("[WIFI] STA OK. " );
     if (apActive) {
-      Serial.println("[WIFI] Wylaczam AP po polaczeniu STA.");
-      WiFi.softAPdisconnect(true);
-      WiFi.mode(WIFI_STA);
+      // AP zostaje po polaczeniu STA (WIFI_AP_STA) - http://192.168.4.1
+      // jest dostepny zawsze; internet/idzie przez STA.
+      WiFi.mode(WIFI_AP_STA);
     }
+    startConcurrentAP();
     updateNTPTime();
     connectToCluster();
     connectToPotaCluster();
@@ -21119,6 +26840,56 @@ void wifiReconfigure() {
   } else {
     Serial.println("[WIFI] Nieudane. Zostaje/uruchamiam AP.");
     startAPMode();
+  }
+}
+
+// fix30: wymuszenie odswiezenia DHCP/DNS, gdy lacze STA "stoi" (WiFi.status()
+// == WL_CONNECTED i IP jest), ale DNS przestal dzialac. Wykonywane z loop()
+// (WiFi API nie jest bezpieczne miedzy taskami).
+static void forceWifiReconnect() {
+  if (wifiSSID.length() == 0 && wifiSSID2.length() == 0) return;
+  Serial.println("[NET WATCHDOG] Wymuszam reconnect WiFi (re-DHCP/DNS).");
+  WiFi.disconnect(true);
+  delay(300);
+  connectToWiFi();
+}
+
+// fix30: task tla - probe DNS co 20 s. Po 3 kolejnych bledach przy podlaczonym
+// STA ustawia flage reconnectu; sam reconnect wykonuje loop().
+static void netDnsWatchdogTask(void *param) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(20000));
+    if (restartRequested || wifiReconfigRequested || netDnsReconnectRequested) {
+      netDnsFailCount = 0;
+      continue;
+    }
+    if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
+      netDnsFailCount = 0;
+      continue;
+    }
+    IPAddress resolved;
+    if (WiFi.hostByName("pool.ntp.org", resolved)) {
+      if (netDnsFailCount > 0) Serial.println("[NET WATCHDOG] DNS OK (odzyskany)");
+      netDnsFailCount = 0;
+      continue;
+    }
+    netDnsFailCount++;
+    if (netDnsFailCount == 1) {
+      Serial.printf("[NET WATCHDOG] DNS nie odpowiada (proba %d/3) - DNS=%s gw=%s\n",
+                    netDnsFailCount, WiFi.dnsIP(0).toString().c_str(),
+                    WiFi.gatewayIP().toString().c_str());
+    } else if (netDnsFailCount == 2) {
+      // fix31: wypadek routera z DNS-relay - przelacz na publiczny DNS i daj
+      // mu jedna probe, zanim zdecydujemy o reconnect.
+      Serial.printf("[NET WATCHDOG] DNS nie odpowiada (proba %d/3) - ustawiam publiczny DNS 1.1.1.1/8.8.8.8\n", netDnsFailCount);
+      WiFi.config(IPAddress(0,0,0,0), IPAddress(0,0,0,0), IPAddress(0,0,0,0), IPAddress(1,1,1,1), IPAddress(8,8,8,8));
+    } else {
+      Serial.printf("[NET WATCHDOG] DNS nie odpowiada (proba %d/3)\n", netDnsFailCount);
+    }
+    if (netDnsFailCount >= 3) {
+      netDnsFailCount = 0;
+      netDnsReconnectRequested = true;
+    }
   }
 }
 
@@ -21138,7 +26909,8 @@ void connectToCluster() {
   }
   
   unsigned long now = millis();
-  if (now - lastTelnetAttempt < 5000) {
+  unsigned long minGap = max(5000UL, clusterBackoffMs);
+  if (now - lastTelnetAttempt < minGap) {
     return; // Cichy return - nie spamuj logu (to byĂ„Ä…Ă˘â‚¬Ĺˇo gĂ„Ä…Ă˘â‚¬ĹˇĂ„â€šĹ‚wne Ă„Ä…ÄąĹşrĂ„â€šĹ‚dĂ„Ä…Ă˘â‚¬Ĺˇo spamu!)
   }
   
@@ -21165,7 +26937,10 @@ void connectToCluster() {
   unsigned long connectStart = millis();
   
   telnetClient.setTimeout(2500);
-  if (telnetClient.connect(clusterHost.c_str(), clusterPort)) {
+  // connect()+timeout: bez tego, gdy dxspots.com nie odpowiada, connect() wisi
+  // ~18 s (errno 113) i blokuje caly loop() - GPS nie czytany, MQTT zrywany.
+  if (telnetClient.connect(clusterHost.c_str(), clusterPort, 4000)) {
+    clusterBackoffMs = 0;   // sukces - przywroc normalny rytm (co 5 s max)
     unsigned long connectTime = millis() - connectStart;
     Serial.print("[CLUSTER] PoĂ„Ä…Ă˘â‚¬ĹˇÄ‚â€žĂ˘â‚¬Â¦czono z DX Cluster! (czas: ");
     Serial.print(connectTime);
@@ -21182,13 +26957,50 @@ void connectToCluster() {
     clusterLoginScheduled = true;
     clusterSendLoginAtMs = millis() + 1000;
   } else {
+    // Nieudana proba: zwieksz backoff (5s -> 10s -> 20s -> ... -> 5 min max).
+    // Kluczowe: gdy port hosta jest zablokowany, ESP32 potrafi wisiec na
+    // connect() pelne 4s timeout. Bez backoffu byla to proba co ~4-5 s w
+    // kolko, co zabieralo pamiec TLS reszcie HTTPS taskow (HTTP -1 / -32512).
     unsigned long connectTime = millis() - connectStart;
     Serial.print("[CLUSTER] BĂ„Ä…Ă˘â‚¬ĹˇÄ‚â€žĂ˘â‚¬Â¦d poĂ„Ä…Ă˘â‚¬ĹˇÄ‚â€žĂ˘â‚¬Â¦czenia z DX Cluster (czas: ");
     Serial.print(connectTime);
     Serial.println("ms)");
     telnetConnected = false;
+    if (clusterBackoffMs < 300000UL) {
+      clusterBackoffMs = (clusterBackoffMs == 0) ? 10000UL : clusterBackoffMs * 2;
+      if (clusterBackoffMs > 300000UL) clusterBackoffMs = 300000UL;
+    }
   }
   Serial.println("[CLUSTER] connectToCluster() END");
+}
+
+// Task tla: wykonuje connectToCluster() poza loop(). loop() tylko ustawia
+// clusterConnectReq i nie czeka - dzieki temu nawet gdy connect() wisi ~18 s,
+// gpsUpdate() i loopPskMqtt() dzialaja plynie (ikona GPS i spoty PSK).
+static void clusterConnectBgTask(void *param) {
+  (void)param;
+  for (;;) {
+    while (!clusterConnectReq) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    clusterConnectReq = false;
+    // Nie startuj laczenia podczas aktywnych modalow/alertow - UI_Task moze
+    // byc wtedy zablokowany na TFT i nie ma sensu dublowac.
+    if (!wifiConnected || telnetConnected) continue;
+    // Ten sam gating co w connectToCluster() (w tym backoff): bez niego task
+    // tla przy nieosiagalnym/czasowo blokowanym hoscie laczyl sie co ~4 s
+    // w kolko, a kazdy connect() trzyma timeout 4 s - glodzilo pamiec TLS
+    // i powodowalo HTTP -1 / -32512 w innych HTTPS taskach (ISS, PROP, POTA).
+    {
+      unsigned long nowG = millis();
+      unsigned long minGap = max(5000UL, clusterBackoffMs);
+      if (nowG - lastTelnetAttempt < minGap) continue;
+    }
+    clusterConnectBusy = true;
+    connectToCluster();   // moze wisiec do kilkunastu s - tu to nie szkodzi
+    clusterConnectBusy = false;
+    vTaskDelay(pdMS_TO_TICKS(300));
+  }
 }
 
 void connectToPotaCluster() {
@@ -21225,7 +27037,9 @@ void connectToPotaCluster() {
   }
 
   potaTelnetClient.setTimeout(2500);
-  if (potaTelnetClient.connect(potaClusterHost.c_str(), potaClusterPort)) {
+  // connect()+timeout jak w connectToCluster() - nie blokuj loop() przy braku
+  // odpowiedzi serwera (GPS/MQTT pracuja w tym samym loop()).
+  if (potaTelnetClient.connect(potaClusterHost.c_str(), potaClusterPort, 4000)) {
     Serial.println("[POTA] PoĂ„Ä…Ă˘â‚¬ĹˇÄ‚â€žĂ˘â‚¬Â¦czono z POTA Cluster!");
     potaTelnetConnected = true;
     potaTelnetBuffer = "";
@@ -21611,12 +27425,80 @@ void drawQrzPopup() {
     y += 20;
   }
 
-  if (qrzPopupDistance > 0.0) {
-    tft.setCursor(popupX + 10, y);
-    tft.print("Distance: ");
-    tft.print(qrzPopupDistance, 0);
-    tft.print(" km");
-    y += 20;
+  // Az/kompas rysujemy zawsze gdy znamy wspolrzedne stacji (takze dla
+  // przyblizonego lokatora / spotu / cache - wczesniej qrzPopupDistance==0
+  // pomijal caly ten blok i kompasu nie bylo w popupach DX/POTA).
+  float distKm = qrzPopupDistance;
+  bool distRow = false;
+  if (qrzPopupHasLatLon) {
+    if (distKm <= 0.0f) {
+      if (userLatLonValid) {
+        distKm = calculateDistance(userLat, userLon, qrzPopupLat, qrzPopupLon);
+      } else if (userLocator.length() >= 4) {
+        double userLatLocal, userLonLocal;
+        locatorToLatLon(userLocator, userLatLocal, userLonLocal);
+        distKm = calculateDistance(userLatLocal, userLonLocal, qrzPopupLat, qrzPopupLon);
+      }
+    }
+    if (distKm > 0.0) {
+      tft.setCursor(popupX + 10, y);
+      tft.print("Distance: ");
+      tft.print(distKm, 0);
+      tft.print(" km");
+      distRow = true;
+    }
+    if (userLatLonValid) {
+      float brg = calculateBearing(userLat, userLon, qrzPopupLat, qrzPopupLon);
+      tft.setTextColor(UI_COL_ACCENT, TFT_DARKGREY);
+      tft.setCursor(popupX + 200, y);
+      tft.print("AZ: ");
+      tft.print(brg, 0);
+      tft.print(" st");
+      tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+      // Minikompas z igla azymutu (lewy dolny rog popupu).
+      int ccx = popupX + 52, ccy = popupY + popupH - 58, cr2 = 28;
+      tft.drawCircle(ccx, ccy, cr2, TFT_DARKGREY);
+      tft.setTextSize(1);
+      tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+      tft.setCursor(ccx - 3, ccy - cr2 - 8); tft.print("N");
+      tft.setCursor(ccx - 3, ccy + cr2 + 2); tft.print("S");
+      tft.setCursor(ccx - cr2 - 8, ccy - 4); tft.print("W");
+      tft.setCursor(ccx + cr2 + 3, ccy - 4); tft.print("E");
+      double ang = (brg - 90.0) * M_PI / 180.0;
+      int ex = ccx + (int)(cos(ang) * (cr2 - 4));
+      int ey = ccy + (int)(sin(ang) * (cr2 - 4));
+      tft.drawLine(ccx, ccy, ex, ey, UI_COL_ACCENT);
+      tft.fillCircle(ex, ey, 3, UI_COL_ACCENT);
+      distRow = true;
+    }
+    if (distRow) y += 20;
+  }
+
+  // Brak pozycji - jawna informacja zamiast cichego pominiecia AZ (fix57).
+  if (!qrzPopupHasLatLon) {
+    const int mapW = 150, mapH = 80;
+    const int mapX = popupX + popupW - mapW - 10;
+    const int mapY = popupY + 45;
+    String srcTxt = qrzPopupSource.length() > 0 ? qrzPopupSource : String("b/d");
+    tft.fillRect(mapX, mapY, mapW, mapH, 0x630C);
+    tft.drawRect(mapX, mapY, mapW, mapH, TFT_YELLOW);
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_YELLOW, 0x630C);
+    tft.setCursor(mapX + 6, mapY + 8);
+    tft.print("BRAK POZYCJI");
+    tft.setTextColor(TFT_WHITE, 0x630C);
+    tft.setCursor(mapX + 6, mapY + 22);
+    tft.print("dla: ");
+    tft.print(qrzPopupCallsign);
+    tft.setTextColor(TFT_LIGHTGREY, 0x630C);
+    tft.setCursor(mapX + 6, mapY + 38);
+    tft.print("Zrodlo: ");
+    tft.print(srcTxt);
+    tft.setCursor(mapX + 6, mapY + 54);
+    tft.print("- brak AZ / odleglosc");
+    tft.setCursor(mapX + 6, mapY + 68);
+    tft.setTextColor(TFT_YELLOW, 0x630C);
+    tft.print("dotknij = ponow zapytanie");
   }
 
   // Przycisk zamknij
@@ -21762,6 +27644,7 @@ void openQrzPopup(const String &callsign) {
     qrzPopupLat = lat;
     qrzPopupLon = lon;
     qrzPopupHasLatLon = hasLatLon;
+    qrzPopupSource = "cache";
     // Oblicz odlegĹ‚oĹ›Ä‡ jeĹ›li mamy wspĂłĹ‚rzÄ™dne
     if (hasLatLon && userLatLonValid) {
       qrzPopupDistance = calculateDistance(userLat, userLon, lat, lon);
@@ -21775,41 +27658,68 @@ void openQrzPopup(const String &callsign) {
     qrzPopupFetchedAt = millis();
     qrzPopupActive = true;
     drawQrzPopup();
-    // Asynchronous fetch for fresh data - update popup after
-    if (fetchCallookCallsignInfo(qrzPopupCallsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
-      qrzPopupGrid = grid;
-      qrzPopupCountry = country;
-      qrzPopupName = name;
-      qrzPopupEmail = email;
-      qrzPopupQth = qth;
-      // Oblicz odlegĹ‚oĹ›Ä‡ jeĹ›li mamy wspĂłĹ‚rzÄ™dne
-      if (hasLatLon && userLatLonValid) {
-        qrzPopupDistance = calculateDistance(userLat, userLon, lat, lon);
-      } else if (hasLatLon && userLocator.length() >= 4) {
-        double userLatLocal, userLonLocal;
-        locatorToLatLon(userLocator, userLatLocal, userLonLocal);
-        qrzPopupDistance = calculateDistance(userLatLocal, userLonLocal, lat, lon);
-      } else {
-        qrzPopupDistance = 0.0;
+      // Wpis z cache bez wspolrzednych - odswiez z sieci (fix57: stary wpis
+      // potrafil blokowac azymut do 15 min, a 'refresh' tylko czytal cache).
+      if (!hasLatLon) {
+        qrzBypassCache = true;
+        String g3, c3, n3, e3, q3;
+        double la3 = 0, lo3 = 0;
+        bool hl3 = false, any3 = false;
+        String src3 = "";
+        if (fetchQrzCallsignInfo(qrzPopupCallsign, g3, c3, n3, e3, q3, la3, lo3, hl3)) { any3 = true; src3 = "QRZ.com"; }
+        if (!hl3 && fetchHamDbCallsignInfo(qrzPopupCallsign, g3, c3, n3, e3, q3, la3, lo3, hl3)) { any3 = true; src3 = "HamDB"; }
+        if (!hl3 && fetchCallookCallsignInfo(qrzPopupCallsign, g3, c3, n3, e3, q3, la3, lo3, hl3)) { any3 = true; src3 = "Callook"; }
+        qrzBypassCache = false;
+        if (any3) {
+          qrzPopupGrid = g3;
+          qrzPopupCountry = c3;
+          qrzPopupName = n3;
+          qrzPopupEmail = e3;
+          qrzPopupQth = q3;
+          qrzPopupLat = la3;
+          qrzPopupLon = lo3;
+          qrzPopupHasLatLon = hl3;
+          qrzPopupSource = (src3.length() > 0) ? src3 : "cache";
+          // Oblicz odleglosc jesli mamy wspolrzedne
+          if (hl3 && userLatLonValid) {
+            qrzPopupDistance = calculateDistance(userLat, userLon, la3, lo3);
+          } else if (hl3 && userLocator.length() >= 4) {
+            double userLatLocal, userLonLocal;
+            locatorToLatLon(userLocator, userLatLocal, userLonLocal);
+            qrzPopupDistance = calculateDistance(userLatLocal, userLonLocal, la3, lo3);
+          } else {
+            qrzPopupDistance = 0.0;
+          }
+          qrzPopupFetchedAt = millis();
+          drawQrzPopup();
+        }
       }
-      drawQrzPopup();
-    }
-    return;
+      return;
   }
 
-  // JeĹ›li nie ma w cache, pokaĹĽ popup z "Loading..." i pobierz w tle
+  // JeĹ›li nie ma w cache, pokaĹĽ popup z "Loading..." i pobierz w tle.
+  // Resetuj wspĂłĹ‚rzÄ™dne/zrodlo z POPRZEDNIEGO popupu - inaczej przy braku
+  // pozycji rysowala sie stara mapa/AZ zamiast komunikatu "BRAK POZYCJI".
   qrzPopupGrid = "";
   qrzPopupCountry = "Fetching...";
   qrzPopupName = "";
   qrzPopupQth = "";
   qrzPopupDistance = 0.0;
+  qrzPopupLat = 0.0;
+  qrzPopupLon = 0.0;
+  qrzPopupHasLatLon = false;
+  qrzPopupSource = "";
   qrzPopupFetchedAt = 0;
   qrzPopupActive = true;
   drawQrzPopup();
 
-  // Pobierz dane z QRZ.com jako pierwsze (globalne API, wymaga konta)
-  Serial.println("[QRZ POPUP] Trying QRZ.com...");
-  if (fetchQrzCallsignInfo(qrzPopupCallsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+      // Pobierz dane z QRZ.com jako pierwsze (globalne API, wymaga konta).
+      // fix57: pomijaj cache podczas rozwiazywania - czesciowy wpis z QRZ.com
+      // nie moze blokowac Callook/HamDB; wylaczamy na koncu funkcji.
+      qrzBypassCache = true;
+      Serial.println("[QRZ POPUP] Trying QRZ.com...");
+      bool qrzOk = fetchQrzCallsignInfo(qrzPopupCallsign, grid, country, name, email, qth, lat, lon, hasLatLon);
+      if (qrzOk && hasLatLon) {
     Serial.print("[QRZ POPUP] QRZ.com fetch - hasLatLon=");
     Serial.print(hasLatLon ? "true" : "false");
     Serial.print(" lat=");
@@ -21824,6 +27734,7 @@ void openQrzPopup(const String &callsign) {
     qrzPopupLat = lat;
     qrzPopupLon = lon;
     qrzPopupHasLatLon = hasLatLon;
+    qrzPopupSource = "QRZ.com";
     // Oblicz odlegĹ‚oĹ›Ä‡ jeĹ›li mamy wspĂłĹ‚rzÄ™dne
     if (hasLatLon && userLatLonValid) {
       qrzPopupDistance = calculateDistance(userLat, userLon, lat, lon);
@@ -21837,39 +27748,9 @@ void openQrzPopup(const String &callsign) {
     qrzPopupFetchedAt = millis();
     drawQrzPopup();
   } else {
-    // QRZ.com nie zadziaĹ‚aĹ‚ - sprĂłbuj Callook.info (darmowe API, tylko USA)
-    Serial.println("[QRZ POPUP] QRZ.com failed, trying Callook.info...");
-    if (fetchCallookCallsignInfo(qrzPopupCallsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
-    Serial.print("[QRZ POPUP] API fetch - hasLatLon=");
-    Serial.print(hasLatLon ? "true" : "false");
-    Serial.print(" lat=");
-    Serial.print(lat, 6);
-    Serial.print(" lon=");
-    Serial.println(lon, 6);
-    qrzPopupGrid = grid;
-    qrzPopupCountry = country;
-    qrzPopupName = name;
-    qrzPopupEmail = email;
-    qrzPopupQth = qth;
-    qrzPopupLat = lat;
-    qrzPopupLon = lon;
-    qrzPopupHasLatLon = hasLatLon;
-    // Oblicz odlegĹ‚oĹ›Ä‡ jeĹ›li mamy wspĂłĹ‚rzÄ™dne
-    if (hasLatLon && userLatLonValid) {
-      qrzPopupDistance = calculateDistance(userLat, userLon, lat, lon);
-    } else if (hasLatLon && userLocator.length() >= 4) {
-      double userLatLocal, userLonLocal;
-      locatorToLatLon(userLocator, userLatLocal, userLonLocal);
-      qrzPopupDistance = calculateDistance(userLatLocal, userLonLocal, lat, lon);
-    } else {
-      qrzPopupDistance = 0.0;
-    }
-    qrzPopupFetchedAt = millis();
-    drawQrzPopup();
-  } else {
-    // BĹ‚Ä…d pobierania z Callook - sprĂłbuj HamQTH (globalne API)
-    Serial.println("[QRZ POPUP] Callook failed, trying HamDB...");
-    
+    // QRZ.com bez wspolrzednych - miedzynarodowy HamDB (lat/lon wprost)
+    // ma priorytet przed Callook.info (tylko USA, wymaga pelnej lokalizacji).
+    Serial.println("[QRZ POPUP] QRZ.com bez wspolrzednych, probuje HamDB...");
     if (fetchHamDbCallsignInfo(qrzPopupCallsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
       Serial.print("[QRZ POPUP] HamDB fetch - hasLatLon=");
       Serial.print(hasLatLon ? "true" : "false");
@@ -21885,6 +27766,7 @@ void openQrzPopup(const String &callsign) {
       qrzPopupLat = lat;
       qrzPopupLon = lon;
       qrzPopupHasLatLon = hasLatLon;
+      qrzPopupSource = "HamDB";
       // Oblicz odlegĹ‚oĹ›Ä‡ jeĹ›li mamy wspĂłĹ‚rzÄ™dne
       if (hasLatLon && userLatLonValid) {
         qrzPopupDistance = calculateDistance(userLat, userLon, lat, lon);
@@ -21897,9 +27779,43 @@ void openQrzPopup(const String &callsign) {
       }
       qrzPopupFetchedAt = millis();
       drawQrzPopup();
+      qrzBypassCache = false;
       return;
-    }
-    
+    } else {
+      // HamDB nie dal wspolrzednych (albo nie znalazl) - probuj Callook.info.
+      Serial.println("[QRZ POPUP] HamDB bez wspolrzednych, probuje Callook.info...");
+      if (fetchCallookCallsignInfo(qrzPopupCallsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+        Serial.print("[QRZ POPUP] Callook fetch - hasLatLon=");
+        Serial.print(hasLatLon ? "true" : "false");
+        Serial.print(" lat=");
+        Serial.print(lat, 6);
+        Serial.print(" lon=");
+        Serial.println(lon, 6);
+        qrzPopupGrid = grid;
+        qrzPopupCountry = country;
+        qrzPopupName = name;
+        qrzPopupEmail = email;
+        qrzPopupQth = qth;
+        qrzPopupLat = lat;
+        qrzPopupLon = lon;
+        qrzPopupHasLatLon = hasLatLon;
+        qrzPopupSource = "Callook";
+        // Oblicz odlegĹ‚oĹ›Ä‡ jeĹ›li mamy wspĂłĹ‚rzÄ™dne
+        if (hasLatLon && userLatLonValid) {
+          qrzPopupDistance = calculateDistance(userLat, userLon, lat, lon);
+        } else if (hasLatLon && userLocator.length() >= 4) {
+          double userLatLocal, userLonLocal;
+          locatorToLatLon(userLocator, userLatLocal, userLonLocal);
+          qrzPopupDistance = calculateDistance(userLatLocal, userLonLocal, lat, lon);
+        } else {
+          qrzPopupDistance = 0.0;
+        }
+        qrzPopupFetchedAt = millis();
+        drawQrzPopup();
+        qrzBypassCache = false;
+        return;
+      }
+
     // HamQTH teĹĽ nie zadziaĹ‚aĹ‚ - sprĂłbuj znaleĹşÄ‡ lokalizator w spotach DX
     String foundLocator = "";
     Serial.print("[QRZ POPUP] Both APIs failed, searching spots for: ");
@@ -21907,7 +27823,9 @@ void openQrzPopup(const String &callsign) {
     Serial.print("[QRZ POPUP] Total spots in array: ");
     Serial.println(spotCount);
     
-    // Szukaj w tablicy spots (DX Cluster)
+    // Szukaj w tablicy spots (DX Cluster) - fix54: pod mutexem (spots moga
+    // byc aktualizowane przez loopTask w tle).
+    lockDxSpots();
     for (int i = 0; i < spotCount; i++) {
       Serial.print("[QRZ POPUP] Checking spot ");
       Serial.print(i);
@@ -21927,8 +27845,11 @@ void openQrzPopup(const String &callsign) {
         }
       }
     }
+    unlockDxSpots();
     // Szukaj w tablicy potaSpots (POTA)
     if (foundLocator.length() < 4) {
+      // fix54: pod mutexem - potaSpots moga byc aktualizowane przez loopTask.
+      lockDxSpots();
       for (int i = 0; i < potaSpotCount; i++) {
         if (potaSpots[i].callsign.equalsIgnoreCase(qrzPopupCallsign)) {
           if (potaSpots[i].locator.length() >= 4) {
@@ -21937,6 +27858,7 @@ void openQrzPopup(const String &callsign) {
           }
         }
       }
+      unlockDxSpots();
     }
     
     if (foundLocator.length() >= 4) {
@@ -21949,6 +27871,7 @@ void openQrzPopup(const String &callsign) {
       qrzPopupHasLatLon = true;
       qrzPopupCountry = "Data not available";
       qrzPopupName = "(using grid from spot)";
+      qrzPopupSource = "DX spot";
       Serial.print("[QRZ POPUP] Using locator from spot: ");
       Serial.print(foundLocator);
       Serial.print(" lat=");
@@ -21983,6 +27906,7 @@ void openQrzPopup(const String &callsign) {
           qrzPopupLon = spotLon;
           qrzPopupHasLatLon = true;
           qrzPopupCountry = cacheCountry.length() > 0 ? cacheCountry : "Data from cache";
+          qrzPopupSource = "cache";
           qrzPopupName = cacheName.length() > 0 ? cacheName : "(from QRZ cache)";
           Serial.print("[QRZ POPUP] Using locator from QRZ cache: ");
           Serial.println(cacheGrid);
@@ -21994,6 +27918,7 @@ void openQrzPopup(const String &callsign) {
           qrzPopupLon = cacheLon;
           qrzPopupHasLatLon = true;
           qrzPopupCountry = cacheCountry.length() > 0 ? cacheCountry : "Data from cache";
+          qrzPopupSource = "cache";
           qrzPopupName = cacheName.length() > 0 ? cacheName : "(from QRZ cache)";
           Serial.print("[QRZ POPUP] Using lat/lon from QRZ cache");
           drawQrzPopup();
@@ -22008,6 +27933,7 @@ void openQrzPopup(const String &callsign) {
             qrzPopupLon = approxLon;
             qrzPopupHasLatLon = true;
             qrzPopupCountry = "Approximate location";
+            qrzPopupSource = "prefix";
             qrzPopupName = "(from callsign prefix)";
             Serial.print("[QRZ POPUP] Using approximate grid: ");
             Serial.print(approxGrid);
@@ -22033,6 +27959,7 @@ void openQrzPopup(const String &callsign) {
           qrzPopupLon = approxLon;
           qrzPopupHasLatLon = true;
           qrzPopupCountry = "Approximate location";
+          qrzPopupSource = "prefix";
           qrzPopupName = "(from callsign prefix)";
           Serial.print("[QRZ POPUP] Using approximate grid: ");
           Serial.print(approxGrid);
@@ -22050,6 +27977,7 @@ void openQrzPopup(const String &callsign) {
     }
   }
 }
+  qrzBypassCache = false;
 }
 
 // ========== EKRAN "STACJA" (szukaj znaku) ==========
@@ -22537,12 +28465,8 @@ void handleStationTouch(uint16_t x, uint16_t y) {
 #define LOGGER_QSO_PATH "/qso.adi"
 #define LOGGER_QSO_TMP  "/qso.adi.tmp"
 
-// Indeksy pol formularza.
-enum {
-  LOG_F_CALL = 0, LOG_F_RSTS, LOG_F_RSTR, LOG_F_BAND,
-  LOG_F_FREQ, LOG_F_MODE, LOG_F_NAME, LOG_F_QTH
-};
-// Uproszczone indeksy do rysowania (pola z wlasnym wierszem).
+// Indeksy pol formularza zdefiniowane w sekcji forward-deklaracji (poniżej
+// funkcji loggera na gorze pliku) - BLE uzywa ich przed pelna definicja.
 // LOG_F_CALL, LOG_F_RSTS, LOG_F_RSTR, LOG_F_BAND/FREQ/MODE, LOG_F_NAME, LOG_F_QTH
 
 // Rekord QSO trzymany w PSRAM (8 MB) - zapis na SAVE, nie przy kazdym dotknieciu.
@@ -22924,15 +28848,17 @@ static void drawLoggerForm() {
     tft.drawString("(brak wpisow - zapisz pierwsze QSO)", 18, 198);
   }
 
-  // Dolny panel przyciskow dotykowych.
-  const int by = 248, bh = 38, bw = 111;
-  int bx[4] = {8, 125, 242, 359};
-  const char *bt[4] = {"SAVE QSO", "CLEAR", "EXPORT ADIF", "SETTINGS"};
-  uint16_t bc[4] = {(uint16_t)(classic ? TFT_GREEN : UI_COL_ACCENT),
+  // Dolny panel przyciskow dotykowych. Menu ustawien TFT dostepne jest tylko
+  // z ekranu zegara (przytrzymanie 3 s), wiec logger ma 3 akcje (bez SETTINGS).
+  const int by = 248, bh = 38;
+  const int gapX = 10;
+  const int bw = (480 - 16 - 2 * gapX) / 3;
+  int bx[3] = {8, 8 + bw + gapX, 8 + 2 * (bw + gapX)};
+  const char *bt[3] = {"SAVE QSO", "CLEAR", "EXPORT ADIF"};
+  uint16_t bc[3] = {(uint16_t)(classic ? TFT_GREEN : UI_COL_ACCENT),
                     (uint16_t)(classic ? TFT_ORANGE : 0xFD20),
-                    (uint16_t)(classic ? TFT_CYAN : UI_COL_ACCENT2),
-                    (uint16_t)(classic ? TFT_DARKGREY : UI_COL_BORDER)};
-  for (int i = 0; i < 4; i++) {
+                    (uint16_t)(classic ? TFT_CYAN : UI_COL_ACCENT2)};
+  for (int i = 0; i < 3; i++) {
     tft.fillRoundRect(bx[i], by, bw, bh, 8, bc[i]);
     tft.drawRoundRect(bx[i], by, bw, bh, 8, classic ? TFT_WHITE : UI_COL_FAINT);
     tft.setTextDatum(MC_DATUM);
@@ -22945,6 +28871,11 @@ static void drawLoggerForm() {
     tft.setTextDatum(TL_DATUM);
     tft.setTextSize(1);
   }
+
+  // Strzalki nawigacji do innych ekranow - widoczne pod przyciskami akcji
+  // (obszar dotyku y>=296 w handleLoggerTouch). Bez tego uzytkownik nie
+  // wiedzial, ze tam jest strefa zmiany ekranu.
+  drawSwitchScreenFooter();
 }
 
 // Klawiatura ekranowa do edycji aktywnego pola.
@@ -23094,20 +29025,6 @@ static void loggerHandleKeyboardKey(uint16_t x, uint16_t y) {
   }
 }
 
-// Otwiera ekran ustawien urzadzenia (wspolne menu jasnosci/tematu).
-static void loggerOpenSettings() {
-  brightnessMenuPrevScreen = currentScreen;
-  brightnessMenuPrevInMenu = inMenu;
-  brightnessMenuPrevBacklight = backlightPercent;
-  brightnessMenuPrevThemeHue = menuThemeHue;
-  brightnessMenuPrevClockColor = clockDigitsColor;
-  brightnessMenuActive = true;
-  brightnessMenuValue = backlightPercent;
-  brightnessMenuOpenedMs = millis();
-  inMenu = true;
-  drawBrightnessMenu();
-}
-
 void drawLoggerScreen() {
   tft.setTextDatum(TL_DATUM);
   loggerEnsureBuffer();
@@ -23125,10 +29042,12 @@ void handleLoggerTouch(uint16_t x, uint16_t y) {
     return;
   }
 
-  // Dolny panel przyciskow.
-  const int by = 248, bh = 38, bw = 111;
-  int bx[4] = {8, 125, 242, 359};
-  for (int i = 0; i < 4; i++) {
+  // Dolny panel przyciskow (3 akcje; menu ustawien TFT tylko z ekranu zegara).
+  const int by = 248, bh = 38;
+  const int gapX = 10;
+  const int bw = (480 - 16 - 2 * gapX) / 3;
+  int bx[3] = {8, 8 + bw + gapX, 8 + 2 * (bw + gapX)};
+  for (int i = 0; i < 3; i++) {
     if (x >= bx[i] && x <= bx[i] + bw && y >= by && y <= by + bh) {
       if (i == 0) {            // SAVE QSO
         loggerSaveCurrentQso();
@@ -23136,7 +29055,7 @@ void handleLoggerTouch(uint16_t x, uint16_t y) {
       } else if (i == 1) {     // CLEAR
         loggerClearForm();
         drawLoggerForm();
-      } else if (i == 2) {     // EXPORT ADIF
+      } else {                 // EXPORT ADIF
         if (loggerSaveAll()) {
           String ip = WiFi.localIP().toString();
           loggerStatus = "ADIF: http://" + ip + "/qso.adi (" + String(logbookCount) + " QSO)";
@@ -23144,8 +29063,6 @@ void handleLoggerTouch(uint16_t x, uint16_t y) {
           loggerStatus = "Blad eksportu ADIF";
         }
         drawLoggerForm();
-      } else {                 // SETTINGS
-        loggerOpenSettings();
       }
       return;
     }
@@ -23174,6 +29091,83 @@ void handleLoggerTouch(uint16_t x, uint16_t y) {
 
   // Nawigacja ekranow - tylko pas stopki (przyciski akcji zajmuja dol ekranu).
   if (handleScreenSwitchTouch(x, y, 296, 80)) return;
+}
+
+// Wykonuje akcje wejścia BLE->LOGGER w kontekście UI (wywoływane z uiTaskLoop).
+// Callback BLE ustawia loggerBtAction/loggerBtChar/loggerBtClipBuf, a ta funkcja
+// przetwarza je na buforze, rysunku i ew. sieci (loggerCommitKeyboard). Nigdy nie
+// wołać z callbacku BLE - tam jesteśmy w tasku stacka BLE, bez tftLock i z ryzykiem
+// blokady sieci przy QRZ lookup.
+static void loggerProcessBtAction() {
+  uint8_t act = loggerBtAction;
+  if (act == LOGGER_BT_NONE) return;
+  loggerBtAction = LOGGER_BT_NONE;
+
+  // Akcja dotyczy tylko ekranu LOGGER, gdy nie jesteśmy w menu/na innej stronie.
+  if (currentScreen != SCREEN_HAM_LOGGER || inMenu) {
+    loggerBtActiveField = -1;
+    loggerBtClipLen = 0;
+    loggerBtChar = 0;
+    return;
+  }
+
+  switch (act) {
+    case LOGGER_BT_OPEN_FIELD: {
+      int f = loggerBtField;
+      loggerBtActiveField = f;
+      loggerStartKeyboard(f);
+      break;
+    }
+    case LOGGER_BT_CHAR: {
+      if (loggerBtClipLen > 0) {
+        for (uint8_t i = 0; i < loggerBtClipLen; i++) {
+          if (loggerKeyboardBuffer.length() < 14) loggerKeyboardBuffer += (char)loggerBtClipBuf[i];
+        }
+        loggerBtClipLen = 0;
+      } else if (loggerBtChar != 0) {
+        char ch = loggerBtChar;
+        loggerBtChar = 0;
+        if (loggerKeyboardBuffer.length() < 14) loggerKeyboardBuffer += ch;
+      }
+      if (loggerKeyboardActive) drawLoggerKeyboard();
+      break;
+    }
+    case LOGGER_BT_BACK: {
+      if (loggerKeyboardBuffer.length() > 0)
+        loggerKeyboardBuffer.remove(loggerKeyboardBuffer.length() - 1);
+      if (loggerKeyboardActive) drawLoggerKeyboard();
+      break;
+    }
+    case LOGGER_BT_CLEAR: {
+      loggerKeyboardBuffer = "";
+      if (loggerKeyboardActive) drawLoggerKeyboard();
+      break;
+    }
+    case LOGGER_BT_OK: {
+      if (loggerKeyboardActive) loggerCommitKeyboard();
+      loggerBtActiveField = -1;
+      break;
+    }
+    case LOGGER_BT_CANCEL: {
+      loggerKeyboardActive = false;
+      loggerBtActiveField = -1;
+      drawLoggerForm();
+      break;
+    }
+    case LOGGER_BT_MOVE: {
+      static const int fields[] = {LOG_F_CALL, LOG_F_RSTS, LOG_F_RSTR,
+                                   LOG_F_FREQ, LOG_F_NAME, LOG_F_QTH};
+      if (loggerKeyboardActive) loggerCommitKeyboard();
+      int cur = loggerBtActiveField;
+      int next = LOG_F_CALL;
+      for (int i = 0; i < 6; i++) {
+        if (fields[i] == cur) { next = fields[(i + 1) % 6]; break; }
+      }
+      loggerBtActiveField = next;
+      loggerStartKeyboard(next);
+      break;
+    }
+  }
 }
 
 // ========== MENU WYGASZACZA EKRANU ==========
@@ -23419,7 +29413,6 @@ void handleScreenSleepMenuTouch(uint16_t x, uint16_t y) {
   const int saveY = 240;
   if (isPointInRect(x, y, saveX, saveY, saveW, saveH)) {
     screenSleepTimeoutMin = screenSleepMenuTimeoutMin;
-    screenSleepEnabled = true;
     screenSleepLastActivityMs = millis();
     preferences->putInt("sleep_timeout", screenSleepTimeoutMin);
     preferences->putBool("sleep_en", screenSleepEnabled);
@@ -23438,22 +29431,122 @@ void handleScreenSleepMenuTouch(uint16_t x, uint16_t y) {
     return;
   }
 }
+// Ladny zegar wyswietlany w trybie uspienia ekranu (na srodku ekranu).
+// Cala klatka rysowana do pelnoekranowego sprite (16bpp w PSRAM) i wypchana
+// jednym pushSprite(). Punkty: brak migotania (tekst nie znika przy
+// odswierzaniu) i mniej pojedynczych operacji SPI niz bezposrednie rysowanie.
+static bool sleepClockSpriteInitTried = false;
+static bool sleepClockSpriteReady = false;
+static TFT_eSprite sleepClockSprite = TFT_eSprite(&tft);
+
+static bool ensureSleepClockSprite() {
+  if (sleepClockSpriteReady) return true;
+  if (sleepClockSpriteInitTried) return false;
+  sleepClockSpriteInitTried = true;
+  sleepClockSprite.setColorDepth(16);
+  sleepClockSpriteReady = (sleepClockSprite.createSprite(480, 320) != nullptr);
+  if (!sleepClockSpriteReady) {
+    Serial.println("[SS] Brak sprite 480x320 (PSRAM?) - zegar uspienia bez bufora");
+  }
+  return sleepClockSpriteReady;
+}
+
+void drawSleepClock() {
+  static unsigned long lastSleepClockDrawMs = 0;
+  unsigned long nowMs = millis();
+  // Odswiezaj max co 500 ms - zegar sekundowy i tak nie potrzebuje wiecej.
+  if (nowMs - lastSleepClockDrawMs < 500) return;
+  lastSleepClockDrawMs = nowMs;
+
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 1)) return;
+
+  const bool useSprite = ensureSleepClockSprite();
+  // Rysujemy do sprite (tryb uspienia nie wymaga mutexa z UI_Task - oba robia
+  // pushSprite, ale zegar uspienia rysuje sie tylko gdy sleep jest aktywny, a
+  // wtedy UI_Task nie wypycha zadnych klatek na TFT).
+  TFT_eSPI *out = useSprite ? (TFT_eSPI *)&sleepClockSprite : (TFT_eSPI *)&tft;
+
+  // Tlo: pelne wyczyszczenie bufora (lub ekranu, gdy brak sprite).
+  out->fillScreen(TFT_BLACK);
+
+  const int cx = 240;
+  const int cy = 160;
+
+  // Delikatna neonowa ramka
+  out->drawRect(8, 8, 464, 304, 0x3186);
+  out->drawRect(12, 12, 456, 296, 0x2104);
+
+  // Naglowek
+  out->setTextSize(1);
+  out->setTextColor(0x7BEF);
+  out->setCursor(cx - 28, 30);
+  out->print("STANDBY");
+
+  // Linia dekoracyjna pod naglowkiem
+  out->drawFastHLine(cx - 60, 44, 120, 0x2104);
+
+  // Duzy zegar HH:MM - wycentrowany
+  char timeStr[16];
+  snprintf(timeStr, sizeof(timeStr), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+  out->setTextSize(6);
+  int timeW = ((int)strlen(timeStr)) * 6 * 6;
+
+  // Cien najpierw (ciemny, z offsetem 2px), potem jasny tekst na wierzchu.
+  out->setTextColor(0x04D0);
+  out->setCursor(cx - timeW / 2 + 2, cy - 48);
+  out->print(timeStr);
+
+  out->setTextColor(0x07FF);  // neonowy cyjan
+  out->setCursor(cx - timeW / 2, cy - 50);
+  out->print(timeStr);
+
+  // Sekundy - mniejsze, ponizej
+  char secStr[8];
+  snprintf(secStr, sizeof(secStr), "%02d", timeinfo.tm_sec);
+  out->setTextSize(2);
+  out->setTextColor(0x4A69);
+  int secW = ((int)strlen(secStr)) * 6 * 2;
+  out->setCursor(cx - secW / 2, cy + 20);
+  out->print(secStr);
+
+  // Data na dole
+  char dateStr[16];
+  snprintf(dateStr, sizeof(dateStr), "%02d.%02d.%04d", timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
+  out->setTextSize(2);
+  int dateW = out->textWidth(dateStr);
+  out->setTextColor(0xFFE0);  // zloty
+  out->setCursor(cx - dateW / 2, cy + 70);
+  out->print(dateStr);
+
+  if (useSprite) {
+    // Jedno pushSprite() = cale klatka naraz, bez migotania.
+    sleepClockSprite.pushSprite(0, 0);
+  }
+}
 
 void enterScreenSleep() {
   if (!screenSleepEnabled || screenSleepActive) return;
+  // Nie usypiaj podczas menu/ustawien - inaczej ekran gashnie uzytkownikowi
+  // w trakcie konfigurowania i nie da sie wygodnie wylaczyc uspienia.
+  if (inMenu || screenSleepMenuActive || brightnessMenuActive) return;
   // Bez dzialajacego dotyku nie ma jak obudzic ekranu - nie usypiamy go,
   // zeby nie zostawic uzytkownika z czarnym ekranem i wlaczonym podswietleniem.
   if (!touchReady) return;
 
-  Serial.println("[SS] USYPIENIE EKRANU (screenSleep) - writeBacklightDuty(0)");
+  Serial.println("[SS] USYPIENIE EKRANU (screenSleep) - delikatne podswietlenie");
   screenSleepActive = true;
   screenSleepPrevScreen = currentScreen;
 
-  // WyĹ‚Ä…cz podĹ›wietlenie
-  writeBacklightDuty(0);
+  // Zamiast pelnego wygaszenia PWM (writeBacklightDuty(0)) zostawiamy
+  // delikatne podswietlenie SCREEN_SLEEP_BACKLIGHT_PERCENT - na srodku ekranu
+  // bedzie sie wyswietlal ladny zegar (rysowany w petli glownej z drawSleepClock).
+  uint32_t sleepDutyMax = (1U << BACKLIGHT_PWM_RES_BITS) - 1U;
+  writeBacklightDuty(((uint32_t)SCREEN_SLEEP_BACKLIGHT_PERCENT * sleepDutyMax) / 100U);
 
-  // WyczyĹ›Ä‡ ekran
+  // Tlo zegara
   tft.fillScreen(TFT_BLACK);
+  drawSleepClock();
 }
 
 void wakeUpFromSleep() {
@@ -23522,6 +29615,26 @@ void loadPreferences() {
   
   preferences->begin("dxcluster", false);
   yield();
+
+  // Geometria ekranu po pierwszym uruchomieniu nowego firmware: jeśli NVS nie
+  // ma jeszcze klucza tft_pref_v2 (czysty flash / aktualizacja z wersji <1.2e),
+  // zapisujemy fabryczne ustawienia użytkownika, aby boot (również pierwszy)
+  // od razu działał z poprawną orientacją: rotacja 3, inwersja true (normalne
+  // kolory ILI9488), dotyk rotacja 3 + obrót 180° (swap + invert obu osi).
+  if (!preferences->isKey("tft_pref_v2")) {
+    // Orientacja ekranu jak w eksporcie użytkownika (tft_rotation=3,
+    // tft_invert=true, touch_rotation=3, touch_swap_mode="both").
+    preferences->putUChar("tft_rot", 3);
+    preferences->putUChar("touch_rot", 3);
+    preferences->putBool("tft_inv", true);
+    preferences->putBool("touch_swap", false);
+    preferences->putBool("touch_invx", true);
+    preferences->putBool("touch_invy", true);
+    preferences->putBool("tft_pref_v2", true);
+    preferences->end();
+    preferences->begin("dxcluster", false);
+    Serial.println("[TFT] Pierwsze uruchomienie: ustawiono orientację 3 / inwersja true / touch 'both'.");
+  }
 
   // KolejnoĹ›Ä‡ ekranĂłw
   loadDefaultScreenOrder();
@@ -23593,6 +29706,7 @@ void loadPreferences() {
   yield();
   gpsTxPin = preferences->getInt("gps_tx", 17);
   yield();
+  gpsSanitizePins();
   gpsModuleProfile = preferences->getString(NVS_KEY_GPS_PROFILE, "auto");
   gpsModuleProfile.toLowerCase();
   yield();
@@ -23648,18 +29762,18 @@ void loadPreferences() {
   backlightPercent = preferences->getInt("tft_backlight", TFT_BACKLIGHT);
   if (backlightPercent < MIN_BACKLIGHT_PERCENT) backlightPercent = MIN_BACKLIGHT_PERCENT;
   if (backlightPercent > 100) backlightPercent = 100;
-  // Migracja jasnosci (03.11.2026): czcionka ma byc tak jasna jak na samym
-  // poczatku bootu (100%) na WSZYSTKICH ekranach. Wczesniejsze wersje mogly
-  // zapisac nizsze tft_backlight (suwak), przez co po starcie boot log byl
-  // jasny (PWM 100%), a kazdy ekran zegara juz sciemniony (PWM np. 70-80%).
-  // Jednorazowo wracamy do 100% - uzytkownik moze jawnie obnizyc jasnosc
-  // suwakiem w menu TFT / WWW.
-  if (backlightPercent < TFT_BACKLIGHT && !preferences->getBool("tft_bl_mig", false)) {
+  // Twarde 100% po starcie (08.11.2026): pomiar usera wykazal spadek
+  // napiecia na pinie LED z 3,1V do 0,78V (~25% duty) po zakonczeniu bootu.
+  // Przyczyna zaprogramowana: w NVS (tft_backlight) mogla byc zapisana nizsza
+  // jasnosc (suwak), a dawna "migracja tft_bl_mig" dzialala TYLKO RAZ. Na
+  // koncu bootu fadeBacklightTo(efektywna) sciemniacz PWM do tej wartosci.
+  // Teraz: ZAWSZE startuj z 100% i nadpisz NVS. Uzytkownik moze jawnie
+  // zmienic jasnosc suwakiem po starcie (to wylaczy te wymuszenie).
+  if (backlightPercent != TFT_BACKLIGHT) {
     backlightPercent = TFT_BACKLIGHT;
     preferences->putInt("tft_backlight", backlightPercent);
-    preferences->putBool("tft_bl_mig", true);
-    Serial.printf("[BL] Migracja: tft_backlight przywrocone do %d%% (jasna czcionka na wszystkich ekranach)\n",
-                  TFT_BACKLIGHT);
+    Serial.printf("[BL] Wymuszenie 100%% jasnosci (tft_backlight z NVS zostal %d%%)\n",
+                  preferences->getInt("tft_backlight", TFT_BACKLIGHT));
   }
   // Ściemnianie jasności (02.11.2026): suwak = poziom (0-100%); tftNightDimmingAuto
   // decyduje, czy ma się włączać automatycznie wieczorem (true), czy działać stale
@@ -23670,28 +29784,39 @@ void loadPreferences() {
   // Klucz NVS musi miec <=15 znakow (inaczej nvs_set fails KEY_TOO_LONG).
   // "tft_night_dim_auto" (17) nie zapisywal sie - zmieniono na "tft_dim_auto".
   tftNightDimmingAuto = preferences->getBool("tft_dim_auto", false);
+  // Migracja nocnego sciemniania (06.11.2026): starsze wersje (v1.2e) zapisywaly
+  // suwak "tft_night_dim" > 0 BEZ oddzielnego "auto" - sciemnianie dzialalo wtedy
+  // ZAWSZE po lokalnym zmierzchu, niezaleznie od wiedzy uzytkownika. Po aktualizacji
+  // jednorazowo czyscimy ta wartosc (klucz migracji tft_ndim_mig), zeby ekran nigdy
+  // nie sciemniał sam z siebie po starcie, dopoki uzytkownik swiadomie nie wlaczy
+  // "Auto noc" w menu jasnosci. Informacje o stanie nocnego sciemniania daje
+  // log [BL] (baza/nocne/auto/night).
+  if (tftNightDimmingPercent > 0 && !preferences->getBool("tft_ndim_mig", false)) {
+    tftNightDimmingPercent = 0;
+    tftNightDimmingAuto = false;
+    preferences->putInt("tft_night_dim", 0);
+    preferences->putBool("tft_dim_auto", false);
+    preferences->putBool("tft_ndim_mig", true);
+    Serial.println("[BL] Migracja: nocne sciemnianie wyczyszczone (wlaczenie swiadome w menu jasnosci)");
+  }
   // Rozjasnienie panelu (gamma/VCOM) - domyslnie WYLACZONE. Podbicie gamma
   // +VCOM obnizalo kontrast bialych liter/cyfr na czarnym tle (wygladaly na
   // ciemniejsze). Fabryczna krzywa daje najczystszy, najjasniejszy bialy
   // tekst. Opcja pozostaje w WWW na zyczenie uzytkownika.
+  // "Rozjasnienie panelu" (gamma/VCOM) WYŁĄCZONE NA STAŁE (08.11.2026).
+  // Podbicie gamma/VCOM obnizalo kontrast bialych liter (wygladaly szaro) -
+  // patrz komentarz przy /api/config. Nawet gdy w NVS zostalo true z wczesniej
+  // zapisanej wersji, wymuszamy false i nadpisujemy NVS przy kazdym starcie.
   tftPanelBrighten = preferences->getBool("tft_panel_br", false);
-  // Migracja v1.2d-po-poludniu: wersje z 02.11.2026 (ca6baf4/408dd8b) mialy
-  // "rozjasnienie panelu" domyslnie WLACZONE i zapisywaly tft_panel_br=true do NVS.
-  // Pozniejsza zmiana domyslnej wartosci nie czysci istniejacych urzadzen -
-  // stale true podbijalo gamme/VCOM, przez co biale litery/cyfry wygladaly
-  // CIEMNIEJ. Czyscimy ten klucz RAZ (fabryczna krzywa = najjasniejszy bialy,
-  // zgodnie z v1.2c). Uzytkownik moze jawnie wrocic do opcji z WWW.
-  if (tftPanelBrighten && !preferences->getBool("tft_pbr_mig", false)) {
+  if (tftPanelBrighten) {
     tftPanelBrighten = false;
     preferences->putBool("tft_panel_br", false);
-    preferences->putBool("tft_pbr_mig", true);
-    Serial.println("[TFT] Migracja: wylaczone stale rozjasnienie panelu (gamma/VCOM) z NVS");
+    Serial.println("[TFT] Wylaczono stale rozjasnienie panelu (gamma/VCOM) - fabryczna krzywa = maksymalny kontrast bieli");
   }
-  // Domyślna inwersja OFF: panel uzytkownika dzialal z OFF (log 08:07 -> 0x20),
-  // a TFT_INVERSION_ON w tft_setup.h wlaczal ja po czystym flash, przez co biale
-  // tlo bootu robilo sie CZARNE (ciemnienie liter). Startuj zawsze z OFF;
-  // uzytkownik moze wlaczyc przez WWW (tft_invert).
-  tftInvertColors = sanitizeTftInvertSetting(preferences->getBool("tft_inv", false));
+  // Inwersja kolorow. Dla paneli ILI9488 wlaczonych przez TFT_INVERSION_ON
+  // wartosc true (0x21) = normalne kolory (czarny ekran), false (0x20) = negatyw.
+  // Domyślnie true, zgodnie z tft_setup.h; uzytkownik moze przełączyc w WWW.
+  tftInvertColors = sanitizeTftInvertSetting(preferences->getBool("tft_inv", true));
   tftLanguage = preferences->getUChar("tft_lang", TFT_LANG_PL);
   if (tftLanguage >= TFT_LANG_COUNT) tftLanguage = TFT_LANG_PL;
   dxTableSizeMode = preferences->getUChar("tft_tbl_size", DX_TABLE_SIZE_NORMAL);
@@ -23728,6 +29853,27 @@ void loadPreferences() {
   }
   clockFontIndex = (uint8_t)preferences->getInt("clock_font", 0);
   if (clockFontIndex > CLOCK_FONT_COUNT) clockFontIndex = 0;
+  clockColorMixActive = preferences->getBool("mix_color", false);
+  clockColorMixIndex = 0;
+  clockRainbowActive = preferences->getBool("rainbow_color", false);
+  // Nowy tryb koloru zegara. NVS "clock_mode" ma pierszenstwo; gdy nieustawiony
+  // (migracja), wywnioskuj go ze starych flag mix/rainbow.
+  if (preferences->isKey("clock_mode")) {
+    clockColorMode = (uint8_t)preferences->getInt("clock_mode", CLOCK_COLOR_FIXED);
+    if (clockColorMode > CLOCK_COLOR_BREATH) clockColorMode = CLOCK_COLOR_FIXED;
+  } else if (clockRainbowActive) {
+    clockColorMode = CLOCK_COLOR_RAINBOW;
+  } else if (clockColorMixActive) {
+    clockColorMode = CLOCK_COLOR_MIX;
+  }
+  clockMixSmooth = preferences->getBool("clock_mixsmoo", true);
+  clockNightColor = preferences->getUInt("clock_nightco", 0xF800);
+  if (clockNightColor == 0) clockNightColor = 0xF800;
+  // Zachowaj spójnosc: flagi binarne odzwierciedlaja nowy tryb.
+  clockColorMixActive = (clockColorMode == CLOCK_COLOR_MIX);
+  clockRainbowActive = (clockColorMode == CLOCK_COLOR_RAINBOW);
+  lastMixClockMinute = -1;
+  lastRandomHour = -1;
   touchXMin = preferences->getInt("touch_xmin", TOUCH_X_MIN);
   touchXMax = preferences->getInt("touch_xmax", TOUCH_X_MAX);
   touchYMin = preferences->getInt("touch_ymin", TOUCH_Y_MIN);
@@ -23824,6 +29970,14 @@ void loadPreferences() {
   if (screenSaverTimeoutMin > 60) screenSaverTimeoutMin = 60;
   screenSaverLastActivityMs = millis();
   screenSaverActive = false;
+
+  // Konfiguracja uspienia ekranu
+  screenSleepEnabled = preferences->getBool("sleep_en", false);
+  screenSleepTimeoutMin = preferences->getInt("sleep_timeout", DEFAULT_SCREEN_SLEEP_TIMEOUT_MIN);
+  if (screenSleepTimeoutMin < 1) screenSleepTimeoutMin = 1;
+  screenSleepMenuTimeoutMin = screenSleepTimeoutMin;
+  screenSleepLastActivityMs = millis();
+  screenSleepActive = false;
   
   // Wczytaj typ wygaszacza
   int savedType = preferences->getInt("saver_type", 0);
@@ -23858,6 +30012,7 @@ void loadPreferences() {
   String aprsSymPref = preferences->getString("aprs_symbol", aprsSymbolTwoChar);
   applyAprsSymbol(aprsSymPref);
   aprsUserComment = preferences->getString("aprs_comment", "");
+  aprsQthName = preferences->getString("aprs_qth", "");
   aprsAlertCsv = sanitizeAprsAlertList(preferences->getString("aprs_alert", ""));
   aprsAlertEnabled = preferences->getBool("aprs_alert_en", true);
   applyAprsAlertMinSeconds(preferences->getInt(NVS_KEY_APRS_ALERT_MIN_SEC, DEFAULT_APRS_ALERT_MIN_SEC));
@@ -23885,16 +30040,33 @@ void loadPreferences() {
   validateAprsFilterMasks();
   weatherAlertStormEnabled = preferences->getBool(NVS_KEY_WEATHER_ALERT_STORM, false);
   weatherAlertWindEnabled = preferences->getBool(NVS_KEY_WEATHER_ALERT_WIND, false);
+  weatherAlertSnowEnabled = preferences->getBool(NVS_KEY_WEATHER_ALERT_SNOW, false);
+  Serial.printf("[WXSAVE] BOOT wczytano wxal_snow=%s\n", weatherAlertSnowEnabled ? "true" : "false");
+  weatherAlertSnowThresholdCm = preferences->getFloat(NVS_KEY_WEATHER_ALERT_SNOW_CM, DEFAULT_WEATHER_ALERT_SNOW_THRESHOLD_CM);
+  if (weatherAlertSnowThresholdCm < 0.1f) weatherAlertSnowThresholdCm = 0.1f;
+  if (weatherAlertSnowThresholdCm > 20.0f) weatherAlertSnowThresholdCm = 20.0f;
   weatherAlertWindThresholdMs = preferences->getFloat(NVS_KEY_WEATHER_ALERT_WIND_MS, DEFAULT_WEATHER_ALERT_WIND_THRESHOLD_MS);
+  weatherAlertDisplaySec = preferences->getInt(NVS_KEY_WEATHER_ALERT_DISPLAY_SEC, DEFAULT_WEATHER_ALERT_DISPLAY_SEC);
+  if (weatherAlertDisplaySec < MIN_WEATHER_ALERT_DISPLAY_SEC) weatherAlertDisplaySec = MIN_WEATHER_ALERT_DISPLAY_SEC;
+  if (weatherAlertDisplaySec > MAX_WEATHER_ALERT_DISPLAY_SEC) weatherAlertDisplaySec = MAX_WEATHER_ALERT_DISPLAY_SEC;
   openMeteoUrl = preferences->getString(NVS_KEY_OPENMETEO_URL, DEFAULT_OPENMETEO_URL);
   if (openMeteoUrl.length() == 0) openMeteoUrl = DEFAULT_OPENMETEO_URL;
-  weatherIconStormPath = preferences->getString(NVS_KEY_WX_ICON_STORM, "/icon50/burza.bmp");
-  weatherIconWindPath = preferences->getString(NVS_KEY_WX_ICON_WIND, "/icon50/wiatr.bmp");
-  if (weatherIconStormPath.length() == 0) weatherIconStormPath = "/icon50/burza.bmp";
-  if (weatherIconWindPath.length() == 0) weatherIconWindPath = "/icon50/wiatr.bmp";
+  // fix43: ikony alertu pogodowego na SZTYWNO z wbudowanych plikow
+  // /icon50/*.bmp - wlasne ikony i sciezka z NVS sa ignorowane.
+  weatherIconStormPath = "/icon50/burza.bmp";
+  weatherIconWindPath = "/icon50/wiatr.bmp";
+  weatherIconSnowPath = "/icon50/snieg.bmp";
   if (weatherAlertWindThresholdMs < 1.0f) weatherAlertWindThresholdMs = 1.0f;
   if (weatherAlertWindThresholdMs > 60.0f) weatherAlertWindThresholdMs = 60.0f;
+  // Tapeta ekranu glownego: zapamietana sciezka + flag wlaczenia.
+  wallpaperEnabled = preferences->getBool(NVS_KEY_WALLPAPER_ENABLED, true);
+  wallpaperPath = preferences->getString(NVS_KEY_WALLPAPER_PATH, "");
+  if (wallpaperPath.length() > 0 && !LittleFS.exists(wallpaperPath)) {
+    wallpaperPath = findWallpaperPath();   // plik usuniety/sprzatniety - znajdz inny
+  }
   applyAprsAlertDistanceKm(preferences->getFloat(NVS_KEY_APRS_ALERT_DISTANCE_KM, DEFAULT_APRS_ALERT_DISTANCE_KM));
+  enableBuzzerAlert = preferences->getBool(NVS_KEY_ENABLE_BUZZER_ALERT, DEFAULT_ENABLE_BUZZER_ALERT);
+  aprsBuzzerNoc = preferences->getBool(NVS_KEY_APRS_BUZZER_NOC, false);
   enableLedAlert = preferences->getBool(NVS_KEY_ENABLE_LED_ALERT, DEFAULT_ENABLE_LED_ALERT);
   applyLedAlertDurationMs(preferences->getInt(NVS_KEY_LED_ALERT_DURATION_MS, DEFAULT_LED_ALERT_DURATION_MS));
   applyLedAlertBlinkMs(preferences->getInt(NVS_KEY_LED_ALERT_BLINK_MS, DEFAULT_LED_ALERT_BLINK_MS));
@@ -23910,6 +30082,8 @@ void loadPreferences() {
   if (alarmDaysMask == 0) alarmDaysMask = 0x7F;
   if (alarmMelody < 0 || alarmMelody >= ALARM_MELODY_COUNT) alarmMelody = 0;
   if (alarmVolume < ALM_VOL_MIN || alarmVolume > ALM_VOL_MAX) alarmVolume = ALM_VOL_DEFAULT;
+  aprsBeepVolume = preferences->getInt("aprs_beep_vol", ALM_VOL_DEFAULT);
+  if (aprsBeepVolume < ALM_VOL_MIN || aprsBeepVolume > ALM_VOL_MAX) aprsBeepVolume = ALM_VOL_DEFAULT;
   resetAprsAlertCooldownState();
   int storedIntervalMin = preferences->getInt(NVS_KEY_APRS_INTERVAL_MIN, DEFAULT_APRS_INTERVAL_MIN);
   applyAprsIntervalMinutes(storedIntervalMin);
@@ -24012,6 +30186,11 @@ void savePreferences() {
   preferences->putUInt("callsign_color", callsignColor);
   preferences->putUInt("clock_color", clockDigitsColor);
   preferences->putInt("clock_font", clockFontIndex);
+  preferences->putBool("mix_color", clockColorMixActive);
+  preferences->putBool("rainbow_color", clockRainbowActive);
+  preferences->putInt("clock_mode", clockColorMode);
+  preferences->putBool("clock_mixsmoo", clockMixSmooth);
+  preferences->putUInt("clock_nightco", clockNightColor);
   preferences->putInt("tft_sw_sec", tftAutoSwitchTimeSec);
   preferences->putInt("touch_xmin", touchXMin);
   preferences->putInt("touch_xmax", touchXMax);
@@ -24069,6 +30248,7 @@ void savePreferences() {
   preferences->putBool("aprs_beacon", aprsBeaconEnabled);
   preferences->putString("aprs_symbol", aprsSymbolTwoChar);
   preferences->putString("aprs_comment", aprsUserComment);
+  preferences->putString("aprs_qth", aprsQthName);
   preferences->putString("aprs_alert", aprsAlertCsv);
   preferences->putBool("aprs_alert_en", aprsAlertEnabled);
   preferences->putInt(NVS_KEY_APRS_ALERT_MIN_SEC, aprsAlertMinSeconds);
@@ -24087,11 +30267,20 @@ void savePreferences() {
   preferences->putBool("gps_autocfg", gpsAutoConfigure);
   preferences->putBool(NVS_KEY_WEATHER_ALERT_STORM, weatherAlertStormEnabled);
   preferences->putBool(NVS_KEY_WEATHER_ALERT_WIND, weatherAlertWindEnabled);
+  preferences->putBool(NVS_KEY_WEATHER_ALERT_SNOW, weatherAlertSnowEnabled);
+  Serial.printf("[WXSAVE] NVS zapisano wxal_snow=%s\n", weatherAlertSnowEnabled ? "true" : "false");
+  preferences->putFloat(NVS_KEY_WEATHER_ALERT_SNOW_CM, weatherAlertSnowThresholdCm);
   preferences->putFloat(NVS_KEY_WEATHER_ALERT_WIND_MS, weatherAlertWindThresholdMs);
+  preferences->putInt(NVS_KEY_WEATHER_ALERT_DISPLAY_SEC, weatherAlertDisplaySec);
   preferences->putString(NVS_KEY_OPENMETEO_URL, openMeteoUrl);
   preferences->putString(NVS_KEY_WX_ICON_STORM, weatherIconStormPath);
   preferences->putString(NVS_KEY_WX_ICON_WIND, weatherIconWindPath);
+  preferences->putString(NVS_KEY_WX_ICON_SNOW, weatherIconSnowPath);
+  preferences->putBool(NVS_KEY_WALLPAPER_ENABLED, wallpaperEnabled);
+  preferences->putString(NVS_KEY_WALLPAPER_PATH, wallpaperPath);
   preferences->putFloat(NVS_KEY_APRS_ALERT_DISTANCE_KM, aprsAlertDistanceKm);
+  preferences->putBool(NVS_KEY_ENABLE_BUZZER_ALERT, enableBuzzerAlert);
+  preferences->putBool(NVS_KEY_APRS_BUZZER_NOC, aprsBuzzerNoc);
   preferences->putBool(NVS_KEY_ENABLE_LED_ALERT, enableLedAlert);
   preferences->putInt(NVS_KEY_LED_ALERT_DURATION_MS, ledAlertDurationMs);
   preferences->putInt(NVS_KEY_LED_ALERT_BLINK_MS, ledAlertBlinkMs);
@@ -24102,6 +30291,7 @@ void savePreferences() {
   preferences->putInt("alarm_days", (int)alarmDaysMask);
   preferences->putInt("alarm_mel", alarmMelody);
   preferences->putInt("alarm_vol", alarmVolume);
+  preferences->putInt("aprs_beep_vol", aprsBeepVolume);
   preferences->putInt(NVS_KEY_APRS_INTERVAL_MIN, aprsIntervalMinutes);
   // Ograniczenie promienia do 1-50 km przed zapisem
   int radiusToSave = aprsFilterRadius;
@@ -24138,7 +30328,54 @@ RTC_NOINIT_ATTR static uint32_t diagResetMagic;
 RTC_NOINIT_ATTR static uint32_t diagResetCount;
 RTC_NOINIT_ATTR static uint32_t diagLastResetReason;
 RTC_NOINIT_ATTR static uint32_t diagLastMinHeap;
+// fix65: ring buffer ostatnich powodow resetu (przetrwa cieple restarty, nie
+// power-cycle) - do rozpoznania wzorca petli restartow bez logu Serial.
+RTC_NOINIT_ATTR static uint32_t diagResetHistory[8];
+RTC_NOINIT_ATTR static uint32_t diagResetHistoryIdx;
 static const uint32_t DIAG_RESET_MAGIC = 0x48414D43u;  // "HAMC"
+
+// fix68: podsumowanie ostatniego PANIC (z partycji coredump - bez logu Serial).
+// esp_core_dump zapisuje do flash wszystkie taski w chwili crasha; podsumowanie
+// daje taska, PC, wyjatek (cause) i backtrace. Odczytujemy raz przy starcie.
+struct CoreDumpInfo {
+  bool present;
+  char task[17];
+  uint32_t pc;
+  uint32_t cause;
+  uint32_t vaddr;
+  uint32_t bt[16];
+  uint32_t bt_depth;
+};
+static CoreDumpInfo g_coreDump;
+
+static void diagReadCoreDump() {
+  g_coreDump.present = false;
+  g_coreDump.bt_depth = 0;
+  if (esp_core_dump_image_check() != ESP_OK) return;
+  esp_core_dump_summary_t cd;
+  memset(&cd, 0, sizeof(cd));
+  if (esp_core_dump_get_summary(&cd) != ESP_OK) return;
+  g_coreDump.present = true;
+  strncpy(g_coreDump.task, cd.exc_task, sizeof(g_coreDump.task) - 1);
+  g_coreDump.task[sizeof(g_coreDump.task) - 1] = 0;
+  g_coreDump.pc = cd.exc_pc;
+  g_coreDump.cause = cd.ex_info.exc_cause;
+  g_coreDump.vaddr = cd.ex_info.exc_vaddr;
+  uint32_t d = cd.exc_bt_info.depth;
+  if (d > 16) d = 16;
+  for (uint32_t i = 0; i < d; i++) g_coreDump.bt[i] = cd.exc_bt_info.bt[i];
+  g_coreDump.bt_depth = d;
+  Serial.printf("[DIAG] Core dump: task=%s pc=0x%08x cause=%lu vaddr=0x%08x bt=%lu\n",
+                g_coreDump.task, (unsigned)g_coreDump.pc, (unsigned long)g_coreDump.cause,
+                (unsigned)g_coreDump.vaddr, (unsigned long)g_coreDump.bt_depth);
+}
+
+// fix70: wysokie znaki (high-water marks) stosow taskow - najmniejsza liczba
+// wolnych bajtow kiedykolwiek na stosie. Niski wynik = task bliski przepeknienia
+// (stack canary -> PANIC). 0 gdy task nie tworzony.
+static unsigned long taskStackHwm(TaskHandle_t h) {
+  return h ? (unsigned long)uxTaskGetStackHighWaterMark(h) : 0;
+}
 
 static const char *resetReasonName(esp_reset_reason_t rr) {
   switch (rr) {
@@ -24161,11 +30398,16 @@ static void diagRecordReset() {
   if (diagResetMagic != DIAG_RESET_MAGIC) {
     diagResetCount = 1;
     diagResetMagic = DIAG_RESET_MAGIC;
+    diagResetHistoryIdx = 0;
+    memset(diagResetHistory, 0, sizeof(diagResetHistory));
+    diagRestartSource[0] = 0;  // power-cycle: zrodlo restartu nieznane
   } else {
     diagResetCount++;
   }
   diagLastResetReason = (uint32_t)rr;
   diagLastMinHeap = 0;
+  diagResetHistory[diagResetHistoryIdx % 8] = (uint32_t)rr;
+  diagResetHistoryIdx++;
   Serial.printf("[DIAG] Restart #%lu, powod: %s (%d)\n",
                 (unsigned long)diagResetCount, resetReasonName(rr), (int)rr);
 }
@@ -24214,6 +30456,25 @@ static bool streamLittleFsFile(const char *path, const char *contentType, int ma
   return true;
 }
 
+// Czy plik w LittleFS zawiera podany fragment (czytany strumieniowo, bez
+// wczytywania calosci do RAM). Uzywane np. do wykrycia, czy panel WWW ma
+// sekcje BLE - jesli nie, serwujemy wbudowany panel, ktory ja zawsze ma.
+static bool fileContains(const char *path, const char *needle) {
+  if (!littleFsReady) return false;
+  File f = LittleFS.open(path, "r");
+  if (!f) return false;
+  size_t nlen = strlen(needle);
+  String buf;
+  bool found = false;
+  while (f.available() && !found) {
+    buf += (char)f.read();
+    if (buf.length() > nlen + 512) buf.remove(0, buf.length() - nlen - 512);
+    if (buf.indexOf(needle) >= 0) found = true;
+  }
+  f.close();
+  return found;
+}
+
 // Czy klient przyjmie gzip (naglowek Accept-Encoding).
 static bool clientAcceptsGzip() {
   if (server == nullptr) return false;
@@ -24229,17 +30490,37 @@ static bool clientAcceptsGzip() {
 // Naglowek Cache-Control pozwala przegladarce nie pobierac zasobu ponownie.
 static bool streamStaticAsset(const char *path, const char *contentType, int maxAgeSec) {
   if (!littleFsReady) return false;
-  if (maxAgeSec > 0) {
+  // Strony HTML w ogole nie powinny byc cache'owane - user po zmianach w
+  // panelu WWW musi od razu widziec nowa wersje (Ctrl+F5 nie potrzebne).
+  // Inne pliki (css/js) moga byc cache'owane krotko (maxAgeSec > 0).
+  if (strstr(contentType, "text/html") != nullptr) {
+    server->sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    server->sendHeader("Pragma", "no-cache");
+    server->sendHeader("Expires", "0");
+  } else if (maxAgeSec > 0) {
     server->sendHeader("Cache-Control", String("public, max-age=") + String(maxAgeSec));
   }
   String gzPath = String(path) + ".gz";
   if (clientAcceptsGzip() && LittleFS.exists(gzPath.c_str())) {
-    File f = LittleFS.open(gzPath.c_str(), "r");
+    // Uzywaj .gz tylko gdy jest nie starszy niz wersja niezdekompresowana.
+    // Jesli LittleFS zostal zaktualizowany tylko czesciowo (nowy index.html,
+    // stary index.html.gz), serwowanie starego .gz cofneloby zmiany w panelu.
+    bool gzFresh = false;
+    File f = LittleFS.open(path, "r");
     if (f) {
-      server->sendHeader("Vary", "Accept-Encoding");
-      server->streamFile(f, contentType);
+      File g = LittleFS.open(gzPath.c_str(), "r");
+      if (g && g.getLastWrite() >= f.getLastWrite()) gzFresh = true;
+      if (g) g.close();
       f.close();
-      return true;
+    }
+    if (gzFresh) {
+      File g = LittleFS.open(gzPath.c_str(), "r");
+      if (g) {
+        server->sendHeader("Vary", "Accept-Encoding");
+        server->streamFile(g, contentType);
+        g.close();
+        return true;
+      }
     }
   }
   if (!LittleFS.exists(path)) return false;
@@ -24252,32 +30533,32 @@ static bool streamStaticAsset(const char *path, const char *contentType, int max
 
 String getManualPL() {
   return String(
-    "ESP32-HAM-CLOCK v1.2d (23.10.2026)\n"
+    "ESP32-HAM-CLOCK v1.2e (06.11.2026)\n"
     "Autor oprogramowania: Tomasz SP9TNV\n"
-    "Na podstawie projektu: Konrad Wisniewski SP3KON (z uĹĽyciem AI)\n"
+    "Na podstawie projektu: Konrad Wisniewski SP3KON (z użyciem AI)\n"
     "Kontakt: SP9TNV@gmail.com\n\n"
-    "Wgrywanie przez przeglÄ…darkÄ™ (ESP Web Tools)\n"
+    "Wgrywanie przez przeglądarkę (ESP Web Tools)\n"
     "- Strona: https://tom50505050.github.io/esp32-ham-clock-s3/flash/\n"
     "- Wymagany Chrome lub Edge (WebSerial).\n"
-    "- Pliki znajdujÄ… siÄ™ w folderze: build\\esp32s3\\\n"
+    "- Pliki znajdują się w folderze: build\\esp32s3\\\n"
     "- Dotyczy: ESP32-S3-WROOM-1 N16R8 (16MB flash, 8MB PSRAM, tablica partycji partitions.csv).\n\n"
     "Wgrywanie:\n"
     "1. bootloader.bin    0x0\n"
     "2. partitions.bin    0x8000\n"
     "3. firmware.bin      0x10000\n"
     "4. littlefs.bin      0x400000\n\n"
-    "Po starcie urzÄ…dzenie tworzy AP: SSID ESP32-HAM-CLOCK, hasĹ‚o 1234567890\n"
-    "(jeĹ›li brak konfiguracji WiFi).\n\n"
+    "Po starcie urządzenie tworzy AP: SSID ESP32-HAM-CLOCK, hasło 1234567890\n"
+    "(jeśli brak konfiguracji WiFi).\n\n"
     "Konfiguracja WWW:\n"
-    "- WejdĹş na /config\n"
-    "- WiFi: dwa zestawy SSID/hasĹ‚o (podstawowe i zapasowe)\n"
-    "- DX Cluster: host/port + opcje filtrĂłw\n"
+    "- Wejdź na /config\n"
+    "- WiFi: dwa zestawy SSID/hasło (podstawowe i zapasowe)\n"
+    "- DX Cluster: host/port + opcje filtrów\n"
     "- POTA: External POTA API Link\n"
-    "- HAMALERT: telnet host, port, login i hasĹ‚o\n"
+    "- HAMALERT: telnet host, port, login i hasło\n"
     "- QRZ.com: username i password\n"
     "- OpenWeather: klucz API\n"
-    "- TFT: jasnoĹ›Ä‡, jÄ™zyk, rozmiar tabel, AUTO-SWITCH\n\n"
-    "WiÄ™cej informacji: https://github.com/Tom50505050/esp32-ham-clock\n"
+    "- TFT: jasność, język, rozmiar tabel, AUTO-SWITCH\n\n"
+    "Więcej informacji: https://github.com/Tom50505050/esp32-ham-clock\n"
   );
 }
 
@@ -24290,8 +30571,7 @@ String getManualPL() {
 //  WWW wysyla plik jako surowe cialo z naglowkami X-Filename i X-Upload-Target.
 // ============================================================================
 static String rawUploadPath = "";       // sciezka docelowa w LittleFS
-static String rawUploadTarget = "";     // "splash"/"welcome"/"mapa"/"wxicon_*"
-static bool   rawUploadIsSplash = false;
+static String rawUploadTarget = "";     // "mapa"/"wallpaper"/"wxicon_*"
 static bool   rawUploadActive = false;
 static bool   uploadNoSpace = false; // brak miejsca -> odpowiedz 507 zamiast 200
 static size_t rawSpaceLeft = 0;      // budzet bajtow na biezacy upload (O(1) kontrola)
@@ -24305,56 +30585,39 @@ static String uploadExtOf(const String &name) {
   return (dot >= 0) ? lc.substring(dot) : String("");
 }
 
-// Zwraca sciezke docelowa lub "" gdy format nieobslugiwany.
-// target: "mapa" -> mapa PSK, "welcome" -> ekran powitalny, inaczej splash.
+// Zwraca sciezke docelowa lub "" gdy format nieobslugiwany albo target nieznany.
 static String resolveUploadTarget(const String &target, const String &fname) {
   String ext = uploadExtOf(fname);
   if (ext != ".bmp" && ext != ".png" && ext != ".jpg" && ext != ".jpeg") return "";
   if (target == "mapa") return String(PSK_MAP_BMP_PATH);
-  if (target == "welcome") return "/welcome" + ext;
+  if (target == "wallpaper") return String("/wall") + ext;
+  if (target == "welcome") return String("/welcome") + ext;
+  if (target == "splash") return String("/welcome") + ext; // WWW: "Ekran startowy" -> obraz powitalny
   if (target == "wxicon_storm") return String("/wxicon_storm") + ext;
   if (target == "wxicon_wind") return String("/wxicon_wind") + ext;
-  return "/splash" + ext;
+  if (target == "wxicon_snow") return String("/wxicon_snow") + ext;
+  return "";
 }
 
 // Usuwa stare warianty ikony alertu pogodowego (rozne rozszerzenia), zeby
 // firmware nie wczytal starego pliku. Nowa sciezka trafia do NVS pozniej.
-static void removeOldWxIconVariants(bool storm) {
+static void removeOldWxIconVariants(int which) {
+  // 0=storm, 1=wind, 2=snow
   static const char *exts[] = {".bmp", ".png", ".jpg", ".jpeg"};
-  const char *base = storm ? "/wxicon_storm" : "/wxicon_wind";
+  const char *base = (which == 0) ? "/wxicon_storm"
+                   : (which == 1) ? "/wxicon_wind" : "/wxicon_snow";
   for (const char *e : exts) {
     String p = String(base) + e;
     if (LittleFS.exists(p)) LittleFS.remove(p);
   }
 }
 
-// Usuwa stare warianty ekranu startowego (rozne nazwy/rozszerzenia), zeby
-// firmware nie wczytal starego pliku o wyzszym priorytecie.
-static void removeOldSplashVariants() {
-  static const char *oldSplashes[] = {
-    "/splash.png", "/splash.jpg", "/splash.jpeg", "/splash.bmp",
-    "/splash_16bit.bmp", "/splash16.bmp", "/icon50/splash.bmp",
-    "/boot.bmp", "/boot.png", "/logo.bmp", "/logo.png",
-    "/start.bmp", "/start.png"};
-  for (const char *o : oldSplashes) {
-    if (LittleFS.exists(o)) LittleFS.remove(o);
-  }
-}
 
-// Usuwa stare warianty ekranu powitalnego (zastepowanego grafika).
-static void removeOldWelcomeVariants() {
-  static const char *oldWelcome[] = {
-    "/welcome.png", "/welcome.jpg", "/welcome.jpeg", "/welcome.bmp"};
-  for (const char *o : oldWelcome) {
-    if (LittleFS.exists(o)) LittleFS.remove(o);
-  }
-}
 
 static void rawUploadReset() {
   if (rawUploadFile) rawUploadFile.close();
   rawUploadPath = "";
   rawUploadTarget = "";
-  rawUploadIsSplash = false;
   rawUploadActive = false;
   uploadNoSpace = false;
   rawSpaceEnforce = false;
@@ -24368,16 +30631,20 @@ static void rawUploadFinish() {
   File f = LittleFS.open(rawUploadPath);
   if (f) { sz = f.size(); f.close(); }
   Serial.printf("[UPLOAD] Zakonczono: %s (%d B)\n", rawUploadPath.c_str(), (int)sz);
-  // Ikona alertu pogodowego: zapisz nowa sciezke w NVS, zeby przetrwala restart.
-  if (sz > 0 && rawUploadTarget == "wxicon_storm") {
-    weatherIconStormPath = rawUploadPath;
-    if (preferences) preferences->putString(NVS_KEY_WX_ICON_STORM, weatherIconStormPath);
-  } else if (sz > 0 && rawUploadTarget == "wxicon_wind") {
-    weatherIconWindPath = rawUploadPath;
-    if (preferences) preferences->putString(NVS_KEY_WX_ICON_WIND, weatherIconWindPath);
+  // fix43: wgrywanie wlasnych ikon alertu WYLACZONE - aktywne ikony sa stale
+  // (wbudowane /icon50/*.bmp), upload nie zmienia sciezki ani NVS.
+  if (sz > 0 && rawUploadTarget == "wallpaper") {
+    // Nowa tapeta: wlacz i zapamietaj sciezke (NVS), ekran zegara odswiezy tlo.
+    wallpaperPath = rawUploadPath;
+    wallpaperEnabled = true;
+    if (preferences) {
+      preferences->putBool(NVS_KEY_WALLPAPER_ENABLED, wallpaperEnabled);
+      preferences->putString(NVS_KEY_WALLPAPER_PATH, wallpaperPath);
+    }
+    Serial.printf("[WALL] Upload tapety: %s (%d B) - aktualizuje ekran glownego\n",
+                  wallpaperPath.c_str(), (int)sz);
+    if (currentScreen == SCREEN_HAM_CLOCK) clockMonoGeneration = 0; // wymus pelne przerysowanie
   }
-  // Nie odswiezamy tu ekranu startowego - WWW po uploadzie robi redirect (GET /),
-  // ktory i tak rysuje splash. Odswiezanie tutaj powodowalo miganie ekranu.
   if (currentScreen == SCREEN_PSK_MAP && tftLock(0)) { drawPskMap(); tftUnlock(); }
 }
 
@@ -24388,6 +30655,12 @@ static void rawUploadFinish() {
 // "TypeError: Failed to fetch" zamiast czytelnego bledu braku miejsca.
 static void rawUploadAbortNoSpace(const char *why) {
   Serial.printf("[UPLOAD] Brak miejsca w LittleFS (RAW, %s) - przerywam upload\n", why);
+  // Diagnostyka: realne wolne miejsce i budzet w chwili bledu - pozwala
+  // odroznic fizycznie pelny FS od problemu fragmentacji/BDZ na large files.
+  Serial.printf("[UPLOAD] DIAG: free=%u B (total=%u used=%u), rawSpaceLeft=%u B, plik=%d B\n",
+                (unsigned)(LittleFS.totalBytes() - LittleFS.usedBytes()),
+                (unsigned)LittleFS.totalBytes(), (unsigned)LittleFS.usedBytes(),
+                (unsigned)rawSpaceLeft, (int)(rawUploadFile ? rawUploadFile.size() : -1));
   String path = rawUploadPath;
   if (rawUploadFile) rawUploadFile.close();
   rawUploadReset();                 // czysci rawUploadActive i uploadNoSpace
@@ -24397,15 +30670,13 @@ static void rawUploadAbortNoSpace(const char *why) {
 
 // Stan uploadu multipart (stara sciezka - zachowana dla kompatybilnosci).
 static String mpUploadPath = "";
-static bool   mpUploadIsSplash = false;
 static bool   mpUploadActive = false;
 
 // Wspolna obsluga uploadu. Rozpoznaje tryb po naglowku Content-Type:
 //  - multipart/form-data -> klasyczna sciezka WebServer::upload()
 //  - cokolwiek innego    -> RAW (surowe cialo wg Content-Length) - szybkie i
 //    niezawodne dla duzych plikow binarnych.
-// targetForced: "mapa", "welcome" lub "splash"; naglowek X-Upload-Target ma
-// pierwszenstwo nad ta wartoscia, a gdy oba puste - domyslnie "splash".
+// targetForced: "mapa"; naglowek X-Upload-Target moze go nadpisac.
 static void handleUpload(const String &targetForced) {
   if (!server) return;
   String ctype = server->header("Content-Type");
@@ -24416,18 +30687,16 @@ static void handleUpload(const String &targetForced) {
       mpUploadActive = false;
       uploadNoSpace = false;
       if (!littleFsReady) return;
-      // Naglowek X-Upload-Target ma pierwszenstwo nad celem wymuszonym przez
-      // trase - inaczej upload na /upload_splash z naglowkiem "splash" trafialby
-      // do celu domyslnego ("welcome").
       String target = server->header("X-Upload-Target");
       if (target.length() == 0) target = targetForced;
-      if (target.length() == 0) target = "splash";
       String path = resolveUploadTarget(target, upload.filename);
       if (path.length() == 0) { Serial.println("[UPLOAD] Nieobslugiwany format"); return; }
-      if (target == "welcome") removeOldWelcomeVariants();
-      else if (target == "wxicon_storm") removeOldWxIconVariants(true);
-      else if (target == "wxicon_wind") removeOldWxIconVariants(false);
-      else if (target != "mapa") removeOldSplashVariants();
+      if (target == "wxicon_storm") removeOldWxIconVariants(0);
+      else if (target == "wxicon_wind") removeOldWxIconVariants(1);
+      else if (target == "wxicon_snow") removeOldWxIconVariants(2);
+      else if (target == "wallpaper") removeOldWallpaperVariants();
+      else if (target == "welcome") removeOldWelcomeVariants();
+      else if (target == "splash") removeOldWelcomeVariants();
       if (target == "mapa") pskMapBgInvalidate();  // nowa mapa - przebuduj tlo w PSRAM
       // Kontrola wolnego miejsca (patrz sciezka RAW): zapis do pelnego LittleFS
       // konczy sie bledem, a w skrajnym przypadku panicem (IntegerDivideByZero)
@@ -24448,7 +30717,6 @@ static void handleUpload(const String &targetForced) {
       if (!f) { Serial.println("[UPLOAD] Nie moge otworzyc pliku"); return; }
       f.close();
       mpUploadPath = path;
-      mpUploadIsSplash = (target != "mapa");
       mpUploadActive = true;
       Serial.printf("[UPLOAD] multipart: %s -> %s\n", upload.filename.c_str(), path.c_str());
     } else if (upload.status == UPLOAD_FILE_WRITE) {
@@ -24459,7 +30727,12 @@ static void handleUpload(const String &targetForced) {
       if (!mpUploadActive) return;
       mpUploadActive = false;
       Serial.printf("[UPLOAD] multipart koniec: %s (%d B)\n", mpUploadPath.c_str(), (int)upload.totalSize);
-      // Splash odswiezy GET / po przekierowaniu (patrz /upload_splash) - bez podwojnego rysowania.
+      if (mpUploadPath.startsWith("/welcome") && preferences != nullptr) {
+        preferences->putBool("user_welcome", true);
+        Serial.println("[WELCOME] Wgrano wlasny ekran powitalny: nakladka wylaczona");
+        // fix65: jak w sciezce RAW - restart automatyczny po wgraniu ekranu powitalnego.
+        requestRestart(3000, "WELCOME");
+      }
       if (currentScreen == SCREEN_PSK_MAP && tftLock(0)) { drawPskMap(); tftUnlock(); }
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
       mpUploadActive = false;
@@ -24473,17 +30746,18 @@ static void handleUpload(const String &targetForced) {
     rawUploadReset();
     if (!littleFsReady) return;
     String fname = server->header("X-Filename");
-    if (fname.length() == 0) fname = (targetForced == "mapa") ? "Mapa swiata.bmp" : "splash.bmp";
+    if (fname.length() == 0) fname = (targetForced == "mapa") ? "Mapa swiata.bmp" : "grafika.bmp";
     // Naglowek X-Upload-Target ma pierwszenstwo nad celem wymuszonym przez trase.
     String target = server->header("X-Upload-Target");
     if (target.length() == 0) target = targetForced;
-    if (target.length() == 0) target = "splash";
     String path = resolveUploadTarget(target, fname);
     if (path.length() == 0) { Serial.println("[UPLOAD] Nieobslugiwany format (RAW)"); return; }
-    if (target == "welcome") removeOldWelcomeVariants();
-    else if (target == "wxicon_storm") removeOldWxIconVariants(true);
-    else if (target == "wxicon_wind") removeOldWxIconVariants(false);
-    else if (target != "mapa") removeOldSplashVariants();
+    if (target == "wxicon_storm") removeOldWxIconVariants(0);
+    else if (target == "wxicon_wind") removeOldWxIconVariants(1);
+    else if (target == "wxicon_snow") removeOldWxIconVariants(2);
+    else if (target == "wallpaper") removeOldWallpaperVariants();
+    else if (target == "welcome") removeOldWelcomeVariants();
+    else if (target == "splash") removeOldWelcomeVariants();
     if (target == "mapa") pskMapBgInvalidate();  // nowa mapa - przebuduj tlo w PSRAM
     // Kontrola wolnego miejsca: zapis do pelnego LittleFS konczy sie bledem, a w
     // skrajnym przypadku panicem (IntegerDivideByZero) w littlefs i restartem ESP.
@@ -24515,7 +30789,6 @@ static void handleUpload(const String &targetForced) {
     if (!rawUploadFile) { Serial.println("[UPLOAD] Nie moge otworzyc pliku (RAW)"); return; }
     rawUploadPath = path;
     rawUploadTarget = target;
-    rawUploadIsSplash = (target != "mapa");
     rawUploadActive = true;
     Serial.printf("[UPLOAD] RAW: %s -> %s\n", fname.c_str(), path.c_str());
   } else if (raw.status == RAW_WRITE) {
@@ -24559,6 +30832,14 @@ static void handleUpload(const String &targetForced) {
       if (path.length() > 0) LittleFS.remove(path);
       return;
     }
+    if (raw.status == RAW_END && (rawUploadTarget == "welcome" || rawUploadTarget == "splash") && preferences != nullptr) {
+      preferences->putBool("user_welcome", true);
+      Serial.println("[WELCOME] Wgrano wlasny ekran powitalny (RAW): nakladka wylaczona");
+      // fix65: ekran powitalny rysowany jest w czasie bootu, wiec po wgraniu
+      // nowej tapety powitalnej/startowej restartuj automatycznie (~3 s - po
+      // wyslaniu odpowiedzi HTTP, zeby WWW pokazalo "OK").
+      requestRestart(3000, "WELCOME");
+    }
     rawUploadFinish();
   }
 }
@@ -24579,6 +30860,9 @@ static void sendUploadResult(const char *okBody, const char *okType = "applicati
 
 // Wysyla log ADIF do QRZ Logbook (API). Wymaga klucza API QRZ.
 static String loggerUploadToQrzLogbook() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return "ERR: brak WiFi";
   if (qrzApiKey.length() == 0) return "ERR: brak klucza API QRZ (Ustawienia -> QRZ.com)";
   if (!littleFsReady) return "ERR: LittleFS niedostepny";
@@ -24589,7 +30873,7 @@ static String loggerUploadToQrzLogbook() {
   client.setInsecure();
   HTTPClient http;
   if (!http.begin(client, "https://logbook.qrz.com/api")) return "ERR: HTTP begin";
-  http.setTimeout(15000);
+  http.setTimeout(5000);
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   String body = "KEY=" + urlEncode(qrzApiKey) + "&ACTION=INSERT&ADIF=" + urlEncode(adif);
   int code = http.POST(body);
@@ -24612,6 +30896,9 @@ static String jsonEscape(const String &in);
 // z plikiem "Filename"; zwykle application/x-www-form-urlencoded jest odrzucane
 // ("Invalid content type"). Dane logowania eQSL sa w naglowku ADIF (EQSL_USER/PSWD).
 static String loggerUploadToEqsl() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return "ERR: brak WiFi";
   if (eqslUsername.length() == 0 || eqslPassword.length() == 0)
     return "ERR: brak loginu/hasla eQSL (Ustawienia -> eQSL.cc)";
@@ -24648,6 +30935,9 @@ static String loggerUploadToEqsl() {
 // Odpowiedz XML: <insert>1</insert> = OK, <insert>0</insert> = duplikat,
 // "Unknown user"/"Invalid token" = blad autoryzacji.
 static String loggerUploadToHrdLog() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return "ERR: brak WiFi";
   if (hrdlogCallsign.length() == 0 || hrdlogCode.length() == 0)
     return "ERR: brak danych HRDLog (Ustawienia -> HRDLog.net)";
@@ -24662,7 +30952,7 @@ static String loggerUploadToHrdLog() {
     String rec = loggerBuildAdifRecord(logbook[i]);
     HTTPClient http;
     if (!http.begin(client, "https://robot.hrdlog.net/newentry.aspx")) { fail++; break; }
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
     String body = "Code=" + urlEncode(hrdlogCode) +
                   "&Callsign=" + urlEncode(hrdlogCallsign) +
@@ -24687,6 +30977,9 @@ static String loggerUploadToHrdLog() {
 // HamQTH.com: POST na qso_realtime.php (form-urlencoded).
 // Pola: u (login), p (haslo), c (znak), adif (QSO), prg (nazwa programu), cmd=insert.
 static String loggerUploadToHamQth() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return "ERR: brak WiFi";
   if (hamqthUser.length() == 0 || hamqthPassword.length() == 0)
     return "ERR: brak loginu/hasla HamQTH (Ustawienia -> HamQTH)";
@@ -24701,7 +30994,7 @@ static String loggerUploadToHamQth() {
     String rec = loggerBuildAdifRecord(logbook[i]);
     HTTPClient http;
     if (!http.begin(client, "https://www.hamqth.com/qso_realtime.php")) { fail++; break; }
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
     String body = "u=" + urlEncode(hamqthUser) +
                   "&p=" + urlEncode(hamqthPassword) +
@@ -24728,6 +31021,9 @@ static String loggerUploadToHamQth() {
 // HAMLOG.online: POST JSON na /api/agent/. Kolejne ramki ADIF wysylamy w
 // osobnych zadaniach ADIFADD. Odpowiedz: {"STATUS":"OK"} lub {"ERROR":"..."}.
 static String loggerUploadToHamLog() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return "ERR: brak WiFi";
   if (hamlogApiKey.length() == 0)
     return "ERR: brak klucza API HAMLOG (Ustawienia -> HAMLOG.online)";
@@ -24742,7 +31038,7 @@ static String loggerUploadToHamLog() {
     String rec = loggerBuildAdifRecord(logbook[i]);
     HTTPClient http;
     if (!http.begin(client, "https://hamlog.online/api/agent/")) { fail++; break; }
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/json");
     String body = "{\"ADIFADD\":{\"APIKEY\":\"" + hamlogApiKey + "\",\"ADIFDATA\":\"" + jsonEscape(rec) + "\"}}";
     int code = http.POST(body);
@@ -24795,6 +31091,9 @@ static String loggerUploadAdif(const String &service) {
 // Test logowania BEZ wysylania QSO. Wykonuje lekkie zapytanie autoryzacyjne
 // (QRZ STATUS, HAMLOG KEYSTATUS) albo probe z pustym ADIF (Club Log/HRDLog/HamQTH).
 static String loggerTestConnection(const String &service) {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   String s = service; s.trim(); s.toLowerCase();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return "ERR: brak WiFi";
   WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
@@ -24804,7 +31103,7 @@ static String loggerTestConnection(const String &service) {
     if (qrzApiKey.length() == 0) return "ERR: brak klucza API QRZ";
     HTTPClient http;
     if (!http.begin(client, "https://logbook.qrz.com/api")) return "ERR: HTTP begin";
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
     int code = http.POST("KEY=" + urlEncode(qrzApiKey) + "&ACTION=STATUS");
     String resp = (code > 0) ? http.getString() : String("");
@@ -24842,7 +31141,7 @@ static String loggerTestConnection(const String &service) {
       return "ERR: brak danych Club Log";
     HTTPClient http;
     if (!http.begin(client, "https://clublog.org/realtime.php")) return "ERR: HTTP begin";
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
     String body = "email=" + urlEncode(clublogEmail) +
                   "&password=" + urlEncode(clublogPassword) +
@@ -24861,7 +31160,7 @@ static String loggerTestConnection(const String &service) {
       return "ERR: brak danych HRDLog";
     HTTPClient http;
     if (!http.begin(client, "https://robot.hrdlog.net/newentry.aspx")) return "ERR: HTTP begin";
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
     int code = http.POST("Code=" + urlEncode(hrdlogCode) + "&Callsign=" + urlEncode(hrdlogCallsign) + "&ADIFData=");
     String resp = (code > 0) ? http.getString() : String("");
@@ -24877,7 +31176,7 @@ static String loggerTestConnection(const String &service) {
       return "ERR: brak loginu/hasla HamQTH";
     HTTPClient http;
     if (!http.begin(client, "https://www.hamqth.com/qso_realtime.php")) return "ERR: HTTP begin";
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
     int code = http.POST("u=" + urlEncode(hamqthUser) + "&p=" + urlEncode(hamqthPassword) +
                          "&c=" + urlEncode(hamqthCallsign.length() ? hamqthCallsign : hamqthUser) +
@@ -24894,7 +31193,7 @@ static String loggerTestConnection(const String &service) {
     if (hamlogApiKey.length() == 0) return "ERR: brak klucza API HAMLOG";
     HTTPClient http;
     if (!http.begin(client, "https://hamlog.online/api/agent/")) return "ERR: HTTP begin";
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/json");
     int code = http.POST("{\"KEYSTATUS\":{\"APIKEY\":\"" + hamlogApiKey + "\"}}");
     String resp = (code > 0) ? http.getString() : String("");
@@ -24911,6 +31210,9 @@ static String loggerTestConnection(const String &service) {
 // Club Log: POST na realtime.php (po jednym rekordzie ADIF na QSO).
 // Sukces: HTTP 200 (OK/Duplicate/Modified); 403 = zle dane (STOP!), 400 = odrzucone.
 static String loggerUploadToClubLog() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   if (!wifiConnected || WiFi.status() != WL_CONNECTED) return "ERR: brak WiFi";
   if (clublogEmail.length() == 0 || clublogPassword.length() == 0 ||
       clublogCallsign.length() == 0 || clublogApiKey.length() == 0)
@@ -24926,7 +31228,7 @@ static String loggerUploadToClubLog() {
     String rec = loggerBuildAdifRecord(logbook[i]);
     HTTPClient http;
     if (!http.begin(client, "https://clublog.org/realtime.php")) { fail++; break; }
-    http.setTimeout(15000);
+    http.setTimeout(5000);
     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
     String body = "email=" + urlEncode(clublogEmail) +
                   "&password=" + urlEncode(clublogPassword) +
@@ -24958,45 +31260,60 @@ void setupWebServer() {
 
 
   
-  // Strona glowna - LittleFS jesli plik istnieje i jest kompletny, inaczej wbudowany HTML.
+  // Strona glowna - serwuj LittleFS jesli plik istnieje, w przeciwnym razie
+  // wbudowany panel getMainHTML() (tez kompletny, bez BLE).
   server->on("/", HTTP_GET, []() {
-    if (!streamStaticAsset("/index.html", "text/html; charset=utf-8", 600)) {
+    if (littleFsReady && LittleFS.exists("/index.html")) {
+      streamStaticAsset("/index.html", "text/html; charset=utf-8", 600);
+    } else {
       server->send(200, "text/html; charset=utf-8", getMainHTML());
     }
   });
 
   // Strona glowna (alias /index.html)
   server->on("/index.html", HTTP_GET, []() {
-    if (!streamStaticAsset("/index.html", "text/html; charset=utf-8", 600)) {
+    if (littleFsReady && LittleFS.exists("/index.html")) {
+      streamStaticAsset("/index.html", "text/html; charset=utf-8", 600);
+    } else {
       server->send(200, "text/html; charset=utf-8", getMainHTML());
     }
   });
 
-  // Strona glowna (EN) - jesli LittleFS ma indexEN.html
+  // Strona glowna (EN)
   server->on("/indexEN.html", HTTP_GET, []() {
-    if (!streamStaticAsset("/indexEN.html", "text/html; charset=utf-8", 600)) {
+    if (littleFsReady && LittleFS.exists("/indexEN.html")) {
+      streamStaticAsset("/indexEN.html", "text/html; charset=utf-8", 600);
+    } else {
       server->send(200, "text/html; charset=utf-8", getMainHTML());
     }
   });
 
-  // Strony jezykowe (DE/FR/ES/RU) - jesli LittleFS ma odpowiedni plik.
+  // Strony jezykowe (DE/FR/ES/RU)
   server->on("/indexDE.html", HTTP_GET, []() {
-    if (!streamStaticAsset("/indexDE.html", "text/html; charset=utf-8", 600)) {
+    if (littleFsReady && LittleFS.exists("/indexDE.html")) {
+      streamStaticAsset("/indexDE.html", "text/html; charset=utf-8", 600);
+    } else {
       server->send(200, "text/html; charset=utf-8", getMainHTML());
     }
   });
   server->on("/indexFR.html", HTTP_GET, []() {
-    if (!streamStaticAsset("/indexFR.html", "text/html; charset=utf-8", 600)) {
+    if (littleFsReady && LittleFS.exists("/indexFR.html")) {
+      streamStaticAsset("/indexFR.html", "text/html; charset=utf-8", 600);
+    } else {
       server->send(200, "text/html; charset=utf-8", getMainHTML());
     }
   });
   server->on("/indexES.html", HTTP_GET, []() {
-    if (!streamStaticAsset("/indexES.html", "text/html; charset=utf-8", 600)) {
+    if (littleFsReady && LittleFS.exists("/indexES.html")) {
+      streamStaticAsset("/indexES.html", "text/html; charset=utf-8", 600);
+    } else {
       server->send(200, "text/html; charset=utf-8", getMainHTML());
     }
   });
   server->on("/indexRU.html", HTTP_GET, []() {
-    if (!streamStaticAsset("/indexRU.html", "text/html; charset=utf-8", 600)) {
+    if (littleFsReady && LittleFS.exists("/indexRU.html")) {
+      streamStaticAsset("/indexRU.html", "text/html; charset=utf-8", 600);
+    } else {
       server->send(200, "text/html; charset=utf-8", getMainHTML());
     }
   });
@@ -25077,6 +31394,47 @@ void setupWebServer() {
     }
     String res = loggerTestConnection(service);
     server->send(res.startsWith("OK") ? 200 : 400, "text/plain; charset=utf-8", res);
+  });
+
+  // Sciaganie danych korespondenta dla LOGGER QSO w WWW (ta sama kolejka co
+  // ekran STACJA: cache -> QRZ.com -> HamDB -> callook). Wykonywane synchronicznie
+  // w handlerze (jak /api/log_test) - user sam wcisnal lupke, wiec 1-3 s jest OK.
+  server->on("/api/callsign_lookup", HTTP_GET, []() {
+    String call = server->hasArg("call") ? server->arg("call") : "";
+    call.trim(); call.toUpperCase();
+    if (call.length() < 2) {
+      server->send(400, "application/json; charset=utf-8", "{\"status\":\"error\",\"message\":\"brak_call\"}");
+      return;
+    }
+    String grid, country, name, email, qth;
+    double lat = 0.0, lon = 0.0;
+    bool hasLatLon = false;
+    String source;
+    bool found = false;
+    if (getQrzCacheFresh(call, grid, country, name, email, qth, lat, lon, hasLatLon, QRZ_CACHE_TTL_MS, &source)) {
+      if (source.length() == 0) source = "cache";
+      found = true;
+    } else if (fetchQrzCallsignInfo(call, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+      source = "QRZ.com"; found = true;
+    } else if (fetchHamDbCallsignInfo(call, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+      source = "HamDB"; found = true;
+    } else if (fetchCallookCallsignInfo(call, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+      source = "callook"; found = true;
+    } else {
+      writeQrzNegativeCache(call);
+    }
+    DynamicJsonDocument doc(1024);
+    doc["status"] = found ? "ok" : "notfound";
+    doc["call"] = call;
+    if (found) {
+      doc["name"] = name;
+      doc["qth"] = qth;
+      doc["grid"] = grid;
+      doc["country"] = country;
+      doc["source"] = source;
+    }
+    String out; serializeJson(doc, out);
+    server->send(200, "application/json; charset=utf-8", out);
   });
 
   // Lista QSO z logu (JSON) - podglad w panelu WWW.
@@ -25205,8 +31563,8 @@ void setupWebServer() {
     html += ".back-btn:hover{background:#0055aa;text-decoration:none;}";
     html += "</style></head><body>";
 
-    html += "<h1>đź“» ESP32-HAM-CLOCK - Instrukcja MontaĹĽu i Wgrania</h1>";
-    html += "<a href='/' class='back-btn'>â† PowrĂłt do gĹ‚Ăłwnej</a>";
+    html += "<h1>📻 ESP32-HAM-CLOCK - Instrukcja Montażu i Wgrania</h1>";
+    html += "<a href='/' class='back-btn'>← Powrót do głównej</a>";
 
     // Sekcja montażu (zaktualizowana dla ESP32-S3 N16R8 + ILI9488 IPS)
     html += "<h2>Montaż - schemat połączeń</h2>";
@@ -25317,17 +31675,17 @@ void setupWebServer() {
 
     html += "<div class='note'><strong>Nie działa touch (XPT2046)</strong><br>Sprawdź: T_CLK (GPIO 12), T_CS (GPIO 15), T_DIN (GPIO 11), T_DO (GPIO 14). T_IRQ (GPIO 16) jest opcjonalny - dotyk działa bez niego (tryb odpytywania).</div>";
 
-    html += "<div class='note'><strong>Odwrócone kolory</strong><br>Panel ILI9488 IPS wymaga inwersji (TFT_INVERSION_ON). Można też przełączyć w panelu konfiguracji.</div>";
+    html += "<div class='note'><strong>Normalne kolory</strong><br>Panel ILI9488 IPS wymaga odwróconej ramki (wartość 1 w ustawieniu), aby ekran nie był w negatywie. W WWW (Kalibracja TFT) ustawienie to nazywa się teraz „Normalne”.</div>";
 
     // Stopka
     html += "<hr style='margin:40px 0;'>";
     html += "<p style='text-align:center;color:#666;'>";
-    html += "<strong>ESP32-HAM-CLOCK v1.2d</strong> | Autor oprogramowania: Tomasz SP9TNV<br>";
-    html += "Na podstawie projektu Konrad WiĹ›niewski SP3KON | Licencja: MIT<br>";
+    html += "<strong>ESP32-HAM-CLOCK v1.2e</strong> | Autor oprogramowania: Tomasz SP9TNV<br>";
+    html += "Na podstawie projektu Konrad Wiśniewski SP3KON | Licencja: MIT<br>";
     html += "<a href='mailto:SP9TNV@gmail.com'>SP9TNV@gmail.com</a>";
     html += "</p>";
 
-    html += "<a href='/' class='back-btn'>â† PowrĂłt do gĹ‚Ăłwnej</a>";
+    html += "<a href='/' class='back-btn'>← Powrót do głównej</a>";
     html += "</body></html>";
 
     server->send(200, "text/html; charset=utf-8", html);
@@ -25502,7 +31860,7 @@ void setupWebServer() {
 
   // API - lekki status systemu (dla paska statusu w WWW; bez pelnej konfiguracji)
   server->on("/api/status", HTTP_GET, []() {
-    StaticJsonDocument<256> doc;
+    StaticJsonDocument<1024> doc;
     doc["ip"] = wifiConnected ? WiFi.localIP().toString() : (WiFi.getMode() & WIFI_AP ? WiFi.softAPIP().toString() : "disconnected");
     doc["heap"] = ESP.getFreeHeap();
     doc["rssi"] = wifiConnected ? WiFi.RSSI() : 0;
@@ -25510,9 +31868,63 @@ void setupWebServer() {
     doc["reset_count"] = (unsigned long)diagResetCount;
     doc["reset_reason"] = resetReasonName((esp_reset_reason_t)diagLastResetReason);
     doc["min_heap"] = (unsigned long)diagLastMinHeap;
+    // fix65: ostatnie powody resetow (np. "PANIC/CRASH,PANIC/CRASH,TASK_WDT")
+    // - wzorzec petli restartow bez logu Serial.
+    String resetHist;
+    for (unsigned i = 0; i < 8; i++) {
+      if (diagResetHistory[i]) {
+        resetHist += resetReasonName((esp_reset_reason_t)diagResetHistory[i]);
+        resetHist += ",";
+      }
+    }
+    doc["reset_history"] = resetHist;
+    // fix66: zrodlo ostatniego SW restartu (WIFI/TFT/IMPORT/WELCOME/TFT_ROT/CMD).
+    doc["reset_source"] = diagRestartSource;
+    // fix68: szczegoly PANIC z partycji coredump (bez logu Serial).
+    // fix70: pole core_dump jest ZAWSZE obecne (true/false), zeby bylo widac,
+    // ze diagnostyka dziala, nawet gdy nie ma zapisanego zrzutu.
+    doc["core_dump"] = g_coreDump.present;
+    if (g_coreDump.present) {
+      doc["core_task"] = g_coreDump.task;
+      char h[24];
+      snprintf(h, sizeof(h), "0x%08lx", (unsigned long)g_coreDump.pc);
+      doc["core_pc"] = h;
+      doc["core_cause"] = (unsigned long)g_coreDump.cause;
+      snprintf(h, sizeof(h), "0x%08lx", (unsigned long)g_coreDump.vaddr);
+      doc["core_vaddr"] = h;
+      JsonArray bt = doc.createNestedArray("core_bt");
+      for (uint32_t i = 0; i < g_coreDump.bt_depth && i < 16; i++) {
+        snprintf(h, sizeof(h), "0x%08lx", (unsigned long)g_coreDump.bt[i]);
+        bt.add(h);
+      }
+      doc["core_bt_depth"] = (unsigned long)g_coreDump.bt_depth;
+    }
+    // fix70: fragmentacja heapu (najwiekszy ciagly wolny blok) i wysokie znaki
+    // stosow (free stack min) - baza do wykrywania stack canary przed PANIC.
+    // Wazny tylko ciagly blok w wewnetrznym DRAM (MALLOC_CAP_DEFAULT wlaczalby
+    // PSRAM i zawyzal wynik do ~6.5 MB - mylace).
+    multi_heap_info_t hinfo;
+    heap_caps_get_info(&hinfo, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    doc["heap_largest"] = (unsigned long)hinfo.largest_free_block;
+    doc["heap_blocks"] = (unsigned long)hinfo.free_blocks;
+    doc["stack_gps"] = taskStackHwm(gpsTaskHandle);
+    doc["stack_ui"] = taskStackHwm(uiTaskHandle);
+    doc["stack_iss"] = taskStackHwm(issTaskHandle);
+    doc["stack_sonde"] = taskStackHwm(sondeFetchTaskHandle);
+    doc["stack_prop"] = taskStackHwm(propMapFetchTaskHandle);
+    doc["stack_cluster"] = taskStackHwm(clusterConnectTaskHandle);
+    doc["stack_dns"] = taskStackHwm(netDnsWatchdogTaskHandle);
     String response;
     serializeJson(doc, response);
     server->send(200, "application/json", response);
+  });
+
+  // API - skasuj zapisany core dump (po przeczytaniu/analizie).
+  server->on("/api/coredump_clear", HTTP_POST, []() {
+    esp_err_t e = esp_core_dump_image_erase();
+    g_coreDump.present = false;
+    server->send(200, "application/json",
+                 e == ESP_OK ? "{\"status\":\"ok\"}" : "{\"status\":\"err\"}");
   });
 
   // API - pelne sledzenie satelity: pozycja + trajektoria naziemna (ground track)
@@ -25592,6 +32004,7 @@ void setupWebServer() {
       
         DynamicJsonDocument doc(8192);  // Bufor dla peĹ‚nego payloadu konfiguracji z WWW
       DeserializationError err = deserializeJson(doc, body);
+      Serial.printf("[WXSAVE] /api/save body=%d B deserialize=%s\n", (int)body.length(), err ? "BLAD" : "ok");
       if (err) {
         server->send(400, "application/json", "{\"status\":\"error\",\"message\":\"json_parse\"}");
         return;
@@ -25677,6 +32090,7 @@ void setupWebServer() {
       }
       if (doc["gps_rx_pin"].is<int>()) gpsRxPin = doc["gps_rx_pin"].as<int>();
       if (doc["gps_tx_pin"].is<int>()) gpsTxPin = doc["gps_tx_pin"].as<int>();
+      gpsSanitizePins();
       if (doc["timezone"].is<int>()) {
         timezoneHours = doc["timezone"].as<int>();
         if (timezoneHours < -12) timezoneHours = -12;
@@ -25770,6 +32184,11 @@ void setupWebServer() {
         backlightPercent = doc["tft_backlight"].as<int>();
         if (backlightPercent < MIN_BACKLIGHT_PERCENT) backlightPercent = MIN_BACKLIGHT_PERCENT;
         if (backlightPercent > 100) backlightPercent = 100;
+        // Zapis z WWW to jawna zmiana jasnosci przez uzytkownika: koniec
+        // wymuszania 100% po starcie i natychmiastowa aktualizacja PWM, zeby
+        // nowa wartosc nie czekala na watchdog (do 1 s) ani restart.
+        forceFullBacklightAfterBoot = false;
+        applyEffectiveBacklight();
       }
       // Kalibracja pomiaru baterii. Najpierw stosujemy wartosci podane wprost
       // (bat_div_cal/bat_off), a dopiero na koncu jednopunktowa korekte z
@@ -25830,15 +32249,21 @@ void setupWebServer() {
         Serial.printf("[BL] auto-sciemnianie wieczorem = %s\n", tftNightDimmingAuto ? "ON" : "OFF");
         applyEffectiveBacklight();
       }
+      // "Rozjasnienie panelu" (gamma/VCOM) JEST WYŁĄCZONE NA STAŁE (08.11.2026):
+      // podbicie gamma/VCOM (applyPanelBrightnessBoost) unosi szarosc i PSULO
+      // kontrast bialych liter - dokladnie objaw "szarych cyfr" u uzytkownika
+      // (log: [TFT] rozjasnienie panelu = ON). Zawsze fabryczna krzywa
+      // (initTFTGamma) = najjasniejsza, snieznobiała biel. Wartosc z formularza
+      // WWW jest ignorowana, a NVS sprowadzany do false.
       if (doc["tft_panel_brighten"].is<bool>()) {
-        tftPanelBrighten = doc["tft_panel_brighten"].as<bool>();
-        Serial.printf("[TFT] rozjasnienie panelu = %s\n", tftPanelBrighten ? "ON" : "OFF");
+        tftPanelBrighten = false;
+        Serial.println("[TFT] rozjasnienie panelu = OFF (boost gamma/VCOM wylaczony stale - maksymalny kontrast bieli)");
         if (tftInitialized) {
           tftLock();
-          initTFTGamma();  // przywroc domyslna gama/VCOM zanim zastosujemy nowy stan
+          initTFTGamma();
           tftUnlock();
-          if (tftPanelBrighten) applyPanelBrightnessBoost();
         }
+        preferences->putBool("tft_panel_br", false);
       }
       if (doc["tft_invert"].is<bool>()) {
         bool receivedValue = doc["tft_invert"].as<bool>();
@@ -25871,16 +32296,40 @@ void setupWebServer() {
         applyMenuThemeFromHue();
       }
       if (doc["callsign_color"].is<int>()) {
-        callsignColor = doc["callsign_color"].as<int>();
-        if (callsignColor == 0) callsignColor = 65535;  // 0 = czarny (niewidoczny) -> biel
+        int c = doc["callsign_color"].as<int>();
+        if (c <= 0 || c > 0xFFFF) c = 0xFFFF;  // czarny/niewazny -> bialy
+        callsignColor = (uint16_t)c;
       }
       if (doc["clock_color"].is<int>()) {
-        clockDigitsColor = doc["clock_color"].as<int>();
-        if (clockDigitsColor == 0) clockDigitsColor = 0xFFFF;  // 0 = czarny -> bialy
+        int c = doc["clock_color"].as<int>();
+        if (c <= 0 || c > 0xFFFF) c = 0xFFFF;
+        clockDigitsColor = (uint16_t)c;
       }
       if (doc["clock_font"].is<int>()) {
-        clockFontIndex = (uint8_t)doc["clock_font"].as<int>();
-        if (clockFontIndex > CLOCK_FONT_COUNT) clockFontIndex = 0;
+        int f = doc["clock_font"].as<int>();
+        if (f < 0 || f > CLOCK_FONT_COUNT) f = 0;
+        clockFontIndex = (uint8_t)f;
+      }
+      // Tryby TECZA / MIX KOLOR / PORA DNIA / LOSOWY cyfr zegara.
+      // clock_mode (0..4) ma pierszenstwo; klucze binarne clock_rainbow/clock_mix
+      // pozostaja dla kompatybilnosci ze starym JSON-em.
+      if (doc.containsKey("clock_mode")) {
+        uint8_t m = (uint8_t)doc["clock_mode"].as<int>();
+        clockSetMode(m);
+      } else {
+        if (doc.containsKey("clock_rainbow")) {
+          clockRainbowActive = doc["clock_rainbow"].as<bool>();
+          if (clockRainbowActive) { clockColorMode = CLOCK_COLOR_RAINBOW; clockColorMixActive = false; }
+        }
+        if (doc.containsKey("clock_mix")) {
+          clockColorMixActive = doc["clock_mix"].as<bool>();
+          if (clockColorMixActive) { clockColorMode = CLOCK_COLOR_MIX; clockRainbowActive = false; }
+        }
+      }
+      if (doc.containsKey("clock_mix_smooth")) clockMixSmooth = doc["clock_mix_smooth"].as<bool>();
+      if (doc.containsKey("clock_night_color")) {
+        int nc = doc["clock_night_color"].as<int>();
+        if (nc > 0 && nc <= 0xFFFF) clockNightColor = (uint16_t)nc;
       }
       
       // Konfiguracja filtrĂ„â€šĹ‚w CC-Cluster
@@ -25924,6 +32373,11 @@ void setupWebServer() {
       }
       if (doc["aprs_comment"].is<String>()) {
         aprsUserComment = sanitizeAprsComment(doc["aprs_comment"].as<String>());
+      }
+      if (doc["aprs_qth"].is<String>()) {
+        aprsQthName = doc["aprs_qth"].as<String>();
+        aprsQthName.trim();
+        if (aprsQthName.length() > 32) aprsQthName = aprsQthName.substring(0, 32);
       }
       if (doc["aprs_tocall"].is<String>()) {
         aprsToCall = sanitizeAprsToCall(doc["aprs_tocall"].as<String>());
@@ -26002,23 +32456,33 @@ void setupWebServer() {
         weatherAlertWindThresholdMs = wThr;
         lastWeatherAlertFetchMs = 0;
       }
+      if (doc["weather_alert_snow_enabled"].is<bool>()) {
+        weatherAlertSnowEnabled = doc["weather_alert_snow_enabled"].as<bool>();
+        lastWeatherAlertFetchMs = 0;
+        Serial.printf("[WXSAVE] /api/save payload ma weather_alert_snow_enabled=%s\n", weatherAlertSnowEnabled ? "true" : "false");
+      } else {
+        Serial.println("[WXSAVE] /api/save BRAK klucza weather_alert_snow_enabled w payload");
+      }
+      if (doc.containsKey("weather_alert_snow_threshold_cm")) {
+        float sThr = doc["weather_alert_snow_threshold_cm"].as<float>();
+        if (sThr < 0.1f) sThr = 0.1f;
+        if (sThr > 20.0f) sThr = 20.0f;
+        weatherAlertSnowThresholdCm = sThr;
+        lastWeatherAlertFetchMs = 0;
+      }
+      if (doc.containsKey("weather_alert_display_sec")) {
+        int dSec = doc["weather_alert_display_sec"].as<int>();
+        if (dSec < MIN_WEATHER_ALERT_DISPLAY_SEC) dSec = MIN_WEATHER_ALERT_DISPLAY_SEC;
+        if (dSec > MAX_WEATHER_ALERT_DISPLAY_SEC) dSec = MAX_WEATHER_ALERT_DISPLAY_SEC;
+        weatherAlertDisplaySec = dSec;
+      }
       if (doc["openmeteo_url"].is<String>()) {
         String omUrl = doc["openmeteo_url"].as<String>();
         omUrl.trim();
         openMeteoUrl = omUrl.length() ? omUrl : String(DEFAULT_OPENMETEO_URL);
         lastWeatherAlertFetchMs = 0;
       }
-      // Sciezki ikon alertu pogodowego (zmieniane przez upload WWW).
-      if (doc["weather_icon_storm"].is<String>()) {
-        String p = doc["weather_icon_storm"].as<String>();
-        p.trim();
-        if (p.length()) weatherIconStormPath = p;
-      }
-      if (doc["weather_icon_wind"].is<String>()) {
-        String p = doc["weather_icon_wind"].as<String>();
-        p.trim();
-        if (p.length()) weatherIconWindPath = p;
-      }
+      // fix43: pola sciezek ikon alertu ignorowane - ikony wbudowane na sztywno.
       if (doc.containsKey("aprs_alert_min_sec")) {
         int alertMinSecCandidate = aprsAlertMinSeconds;
         if (doc["aprs_alert_min_sec"].is<int>()) {
@@ -26065,6 +32529,15 @@ void setupWebServer() {
           alertDistanceCandidate = alertDistanceStr.toFloat();
         }
         applyAprsAlertDistanceKm(alertDistanceCandidate);
+      }
+      if (doc["enable_buzzer_alert"].is<bool>()) {
+        enableBuzzerAlert = doc["enable_buzzer_alert"].as<bool>();
+      }
+      // Tryb "Buzzer NOC": gdy wlaczony, kazdy alert gra 1 krotki cichy pip
+      // zamiast melodii (patrz aprsBeepPlayForStation()). Nie wylacza tu
+      // enableBuzzerAlert - dzwiek APRS i tak odpala aprsBeepPlayForStation.
+      if (doc.containsKey("aprs_buzzer_noc")) {
+        aprsBuzzerNoc = doc["aprs_buzzer_noc"].as<bool>();
       }
       if (doc["enable_led_alert"].is<bool>()) {
         enableLedAlert = doc["enable_led_alert"].as<bool>();
@@ -26441,7 +32914,6 @@ void setupWebServer() {
       // Zapamietaj reczna pozycje z formularza i (re)uruchom UART GPS bez restartu.
       gpsPositionOverrideActive = false;
       gpsSnapshotManualPosition();
-      gpsApplyConfig();
       savePreferences();
       applyEffectiveBacklight();
       if (tftInitialized) {
@@ -26455,40 +32927,29 @@ void setupWebServer() {
         g_cachedChannel = 0;
         g_haveCachedBssid = false;
       }
-      // Restart TYLKO gdy zmiana wymaga pelnej reinicjalizacji sprzetu: nowa siec
-      // WiFi albo geometria ekranu (rotacja/odwrocenie kolorow). Pozostale
-      // ustawienia (APRS, pogoda, kolory, czasy) dzialaja na zywo - zapis z WWW
-      // nie resetuje juz ESP bez potrzeby.
-      const bool tftGeometryChanged = (tftRotation != prevTftRotation) ||
-                                      (tftInvertColors != prevTftInvert);
-      const bool needRestart = wifiChanged || tftGeometryChanged;
       (void)wifiConfigured;
-      if (needRestart) {
+      (void)prevClusterHost;
+      (void)prevPotaHost;
+      (void)prevAprsHost;
+      // fix64: restart TYLKO gdy zmiana wymaga czystego startu (geometria TFT /
+      // kalibracja ekranu albo nowa siec WiFi). Reszta ustawien dziala na zywo,
+      // wiec zapis przez WWW nie restartuje ESP "co jakis czas".
+      const bool tftGeomChanged = (tftRotation != prevTftRotation) ||
+                                  (tftInvertColors != prevTftInvert);
+      // fix65: wczytanie ustawien z pliku TXT (WWW dodaje marker) - pelny backup
+      // ma wiecej pol niz UI; restart stosuje wszystko od czystego startu.
+      const bool importFromTxt = doc["__imported_from_txt"].is<bool>() &&
+                                 doc["__imported_from_txt"].as<bool>();
+      const bool needsRestart = tftGeomChanged || wifiChanged || importFromTxt;
+      if (needsRestart) {
         server->send(200, "application/json", "{\"status\":\"ok\",\"action\":\"restart\"}");
-        Serial.println("Zapisano konfiguracje wymagajaca restartu. Restart ESP...");
-        requestRestart(1500);
+        Serial.println("Zapisano konfiguracje (zmiana wymaga restartu). Restart ESP...");
+        requestRestart(1500, importFromTxt ? "IMPORT"
+                    : wifiChanged ? "WIFI"
+                    :              "TFT");
       } else {
-        // Zmiana serwerow: rozlacz klientow, a petla polaczy ponownie z nowymi
-        // ustawieniami (connectToCluster/Pota/APRS w loop()).
-        if (clusterHost != prevClusterHost) {
-          telnetClient.stop();
-          telnetConnected = false;
-          clusterLoginSent = false;
-          clusterLoginScheduled = false;
-        }
-        if (potaClusterHost != prevPotaHost) {
-          potaTelnetClient.stop();
-          potaTelnetConnected = false;
-          potaLoginSent = false;
-          potaLoginScheduled = false;
-        }
-        if (aprsIsHost != prevAprsHost) {
-          aprsClient.stop();
-          aprsConnected = false;
-          aprsLoginSent = false;
-        }
-        server->send(200, "application/json", "{\"status\":\"ok\",\"action\":\"saved\"}");
-        Serial.println("Zapisano konfiguracje (bez restartu).");
+        server->send(200, "application/json", "{\"status\":\"ok\",\"action\":\"live\"}");
+        Serial.println("Zapisano konfiguracje (zmiany na zywo, bez restartu).");
       }
     } else {
       server->send(400, "application/json", "{\"status\":\"error\"}");
@@ -26526,6 +32987,54 @@ void setupWebServer() {
     server->send(bOk ? 200 : 400, "application/json", jsonResp);
   });
 
+  // API - tryby TECZA / MIX KOLOR cyfr zegara (bez restartu, na zywo).
+  // Zwykly /api/save konczy sie restartem ESP; tutaj zmieniamy tylko tryby
+  // koloru, zeby nie wylaczac zegara na kilka sekund.
+  server->on("/api/clock_modes", HTTP_POST, []() {
+    String body = server->arg("plain");
+    DynamicJsonDocument jd(512);
+    bool ok = false;
+    if (body.length() > 0 && !deserializeJson(jd, body)) {
+      if (jd.containsKey("clock_mode")) {
+        clockSetMode((uint8_t)jd["clock_mode"].as<int>());
+        ok = true;
+      }
+      if (jd.containsKey("clock_rainbow")) {
+        clockRainbowActive = jd["clock_rainbow"].as<bool>();
+        if (clockRainbowActive) { clockColorMode = CLOCK_COLOR_RAINBOW; clockColorMixActive = false; }
+        ok = true;
+      }
+      if (jd.containsKey("clock_mix")) {
+        clockColorMixActive = jd["clock_mix"].as<bool>();
+        if (clockColorMixActive) { clockColorMode = CLOCK_COLOR_MIX; clockRainbowActive = false; }
+        ok = true;
+      }
+      if (jd.containsKey("clock_mix_smooth")) clockMixSmooth = jd["clock_mix_smooth"].as<bool>();
+      if (jd.containsKey("clock_night_color")) {
+        int nc = jd["clock_night_color"].as<int>();
+        if (nc > 0 && nc <= 0xFFFF) clockNightColor = (uint16_t)nc;
+      }
+      if (ok) {
+        savePreferences();
+        clockMonoInvalidate();
+      }
+    }
+    if (ok) {
+      String resp = "{\"status\":\"ok\",\"clock_rainbow\":";
+      resp += clockRainbowActive ? "true" : "false";
+      resp += ",\"clock_mix\":";
+      resp += clockColorMixActive ? "true" : "false";
+      resp += ",\"clock_mode\":";
+      resp += clockColorMode;
+      resp += ",\"clock_night_color\":";
+      resp += clockNightColor;
+      resp += "}";
+      server->send(200, "application/json", resp);
+    } else {
+      server->send(400, "application/json", "{\"status\":\"error\"}");
+    }
+  });
+
   // API - resetuj kalibracjÄ™ dotyku do wartoĹ›ci domyĹ›lnych
   server->on("/api/reset_touch", HTTP_POST, []() {
     touchXMin = TOUCH_X_MIN;
@@ -26552,7 +33061,34 @@ void setupWebServer() {
 
     Serial.println("TFT rotation reset to default");
     server->send(200, "application/json", "{\"status\":\"ok\",\"action\":\"restart\"}");
-    requestRestart(1500);
+    requestRestart(1500, "TFT_ROT");
+  });
+
+  // API - test dotyku (diagnostyka TFT): wlacza/wylacza tryb.
+  server->on("/api/touch_test", HTTP_POST, []() {
+    touchTestActive = !touchTestActive;
+    drawScreen(currentScreen);
+    server->send(200, "application/json",
+                 String("{\"status\":\"ok\",\"active\":") + (touchTestActive ? "true" : "false") + "}");
+  });
+
+  // API - auto-kalibracja dotyku (celowniki w 4 rogach).
+  server->on("/api/touch_autocal", HTTP_POST, []() {
+    if (touchAutoCalActive) {
+      touchAutoCalActive = false;
+      autocalStep = 0;
+      drawScreen(currentScreen);
+      server->send(200, "application/json", "{\"status\":\"ok\",\"active\":false}");
+      return;
+    }
+    // Znormalizuj rotacje dotyku do rotacji TFT, zeby mierzyc w ukladzie naturalnym.
+    touchRotation = tftRotation;
+    applyTouchRotation();
+    if (preferences != nullptr) preferences->putUChar("touch_rot", touchRotation);
+    autocalStep = 0;
+    touchAutoCalActive = true;
+    drawScreen(currentScreen);
+    server->send(200, "application/json", "{\"status\":\"ok\",\"active\":true}");
   });
 
   // API - usuĹ„ plik z LittleFS
@@ -26642,6 +33178,7 @@ void setupWebServer() {
     doc["hamalert_password"] = hamalertPassword;
     doc["user_callsign"] = userCallsign;
     doc["user_locator"] = userLocator;
+    doc["aprs_qth"] = aprsQthName;
     doc["timezone"] = timezoneHours;
     doc["dst_auto"] = autoDst;
     doc["user_lat"] = userLat;
@@ -26707,6 +33244,11 @@ void setupWebServer() {
     doc["callsign_color"] = callsignColor;
     doc["clock_color"] = clockDigitsColor;
     doc["clock_font"] = clockFontIndex;
+    doc["clock_rainbow"] = clockRainbowActive;
+    doc["clock_mix"] = clockColorMixActive;
+    doc["clock_mode"] = clockColorMode;
+    doc["clock_mix_smooth"] = clockMixSmooth;
+    doc["clock_night_color"] = clockNightColor;
     doc["qrz_status"] = qrzStatus;
     doc["cluster_noann"] = clusterNoAnnouncements;
     doc["cluster_nowwv"] = clusterNoWWV;
@@ -26738,13 +33280,27 @@ void setupWebServer() {
     doc["aprs_alert_wx_enabled"] = aprsAlertWxEnabled;
     doc["weather_alert_storm_enabled"] = weatherAlertStormEnabled;
     doc["weather_alert_wind_enabled"] = weatherAlertWindEnabled;
+    doc["weather_alert_snow_enabled"] = weatherAlertSnowEnabled;
+    doc["weather_alert_snow_threshold_cm"] = weatherAlertSnowThresholdCm;
     doc["weather_alert_wind_threshold_ms"] = weatherAlertWindThresholdMs;
+    doc["weather_alert_display_sec"] = weatherAlertDisplaySec;
+    doc["weather_snow_cm"] = weatherAlertInfo.snowCm;
+    doc["weather_precip_mm"] = weatherAlertInfo.precipMm;
+    doc["weather_snow_alert_now"] = weatherAlertInfo.snow;
+    doc["weather_alert_active"] = weatherAlertInfo.active;
+    doc["weather_alert_storm_now"] = weatherAlertInfo.storm;
+    doc["weather_alert_wind_now"] = weatherAlertInfo.wind;
+    doc["last_weather_alert_fetch_ok"] = lastWeatherAlertFetchOk;
+    doc["weather_alert_coords_ready"] = (userLatLonValid || userLocator.length() >= 4);
     doc["openmeteo_url"] = openMeteoUrl;
     doc["weather_icon_storm"] = weatherIconStormPath;
     doc["weather_icon_wind"] = weatherIconWindPath;
+    doc["weather_icon_snow"] = weatherIconSnowPath;
     doc["aprs_alert_min_sec"] = aprsAlertMinSeconds;
     doc["aprs_alert_screen_sec"] = aprsAlertScreenSeconds;
     doc["aprs_alert_distance_km"] = aprsAlertDistanceKm;
+    doc["enable_buzzer_alert"] = enableBuzzerAlert;
+    doc["aprs_buzzer_noc"] = aprsBuzzerNoc;
     doc["enable_led_alert"] = enableLedAlert;
     doc["led_alert_duration_ms"] = ledAlertDurationMs;
     doc["led_alert_blink_ms"] = ledAlertBlinkMs;
@@ -26907,6 +33463,32 @@ void setupWebServer() {
     server->send(200, "application/json", response);
   });
 
+  // API - wyslij polecenie/tekst do LOGGER (przez ta sama sciezke co BLE).
+  // Uruchom na telefonie przegladarke -> panel /  -> sekcja "Moduly" ->
+  // pole "Napisz do LOGGER z telefonu". Systemowa klawiatura telefonu wpisuje
+  // tekst, a tu trafia on do handleBleLine() - dokladnie tak, jakby przyszedl
+  // z NUS po BLE (LOGGER CALL, znaki, OK, BACK, TAB itd.).
+  server->on("/api/ble", HTTP_POST, []() {
+    if (!server->hasArg("plain")) {
+      server->send(400, "application/json", "{\"status\":\"error\",\"message\":\"no_body\"}");
+      return;
+    }
+    DynamicJsonDocument doc(1024);
+    DeserializationError err = deserializeJson(doc, server->arg("plain"));
+    if (err || !doc.containsKey("cmd")) {
+      server->send(400, "application/json", "{\"status\":\"error\",\"message\":\"bad_json\"}");
+      return;
+    }
+    String cmd = doc["cmd"].as<String>();
+    if (cmd.length() == 0) {
+      server->send(400, "application/json", "{\"status\":\"error\",\"message\":\"empty\"}");
+      return;
+    }
+    // Ten sam mostek co BLE: LOGGER <pole>, L:<pole>, znaki, OK/BACK/X itd.
+    handleBleLine(cmd);
+    server->send(200, "application/json", "{\"status\":\"ok\"}");
+  });
+
   // API - biezacy status GPS (odpytywane przez zakladke "Moduly" w WWW).
   server->on("/api/gps", HTTP_GET, []() {
     DynamicJsonDocument doc(512);
@@ -26970,35 +33552,6 @@ void setupWebServer() {
     handleUpload("mapa");
   });
   
-  // Znajduje aktualny plik ekranu startowego (dowolne obslugiwane rozszerzenie).
-  // (definiowane jako lambda, uzywana przez /splash_preview ponizej)
-
-  // Upload ekranu startowego (splash) - zachowany dla zakladki Linki.
-  server->on("/upload_splash", HTTP_POST, []() {
-    String accept = server->header("Accept");
-    if (accept.indexOf("text/html") >= 0 && !uploadNoSpace) {
-      server->sendHeader("Location", "/");
-      server->send(303, "text/plain", "uploaded");
-    } else {
-      sendUploadResult("{\"status\":\"ok\",\"message\":\"uploaded\"}");
-    }
-  }, []() {
-    handleUpload("splash");
-  });
-
-  // Upload ekranu powitalnego (zastepuje ekran z wersja/autorami).
-  server->on("/upload_welcome", HTTP_POST, []() {
-    String accept = server->header("Accept");
-    if (accept.indexOf("text/html") >= 0 && !uploadNoSpace) {
-      server->sendHeader("Location", "/");
-      server->send(303, "text/plain", "uploaded");
-    } else {
-      sendUploadResult("{\"status\":\"ok\",\"message\":\"uploaded\"}");
-    }
-  }, []() {
-    handleUpload("welcome");
-  });
-
   // Upload ikony alertu pogodowego (burza/wiatr). Zapisuje /wxicon_storm.<ext>
   // albo /wxicon_wind.<ext> i aktualizuje sciezke w NVS.
   server->on("/upload_wxicon_storm", HTTP_POST, []() {
@@ -27011,11 +33564,123 @@ void setupWebServer() {
   }, []() {
     handleUpload("wxicon_wind");
   });
+  server->on("/upload_wxicon_snow", HTTP_POST, []() {
+    sendUploadResult("{\"status\":\"ok\",\"message\":\"uploaded\"}");
+  }, []() {
+    handleUpload("wxicon_snow");
+  });
+  // Upload tapety ekranu glownego (BMP/PNG/JPG -> /wall.<ext>). Po udanym
+  // wgraniu wlacza tapete i odswieza ekran zegara.
+  server->on("/upload_wallpaper", HTTP_POST, []() {
+    sendUploadResult("{\"status\":\"ok\",\"message\":\"uploaded\"}");
+  }, []() {
+    handleUpload("wallpaper");
+  });
 
-  // Podglad ikony alertu pogodowego (WWW). type=storm|wind.
+  // Upload ekranu powitalnego (BMP/PNG/JPG -> /welcome.<ext>). Wywoluje
+  // handleUpload("welcome"); naglowek X-Upload-Target z WWW moze nadpisac cel.
+  server->on("/upload_welcome", HTTP_POST, []() {
+    sendUploadResult("{\"status\":\"ok\",\"message\":\"uploaded\"}");
+  }, []() {
+    handleUpload("welcome");
+  });
+
+  // Podglad wgranego ekranu powitalnego (dla WWW).
+  server->on("/welcome_preview", HTTP_GET, []() {
+    String path = findWelcomePath();
+    if (path.length() > 0 && streamLittleFsFile(path.c_str(), "image/*", 0)) return;
+    server->send(404, "text/plain", "no welcome image");
+  });
+
+  // Upload "ekranu startowego" (WWW) - alias obrazu powitalnego /welcome.<ext>.
+  server->on("/upload_splash", HTTP_POST, []() {
+    sendUploadResult("{\"status\":\"ok\",\"message\":\"uploaded\"}");
+  }, []() {
+    handleUpload("splash");
+  });
+
+  // Podglad "ekranu startowego" - ten sam obraz co /welcome_preview.
+  server->on("/splash_preview", HTTP_GET, []() {
+    String path = findWelcomePath();
+    if (path.length() > 0 && streamLittleFsFile(path.c_str(), "image/*", 0)) return;
+    server->send(404, "text/plain", "no welcome image");
+  });
+
+  // Diagnostyka alertow pogodowych na zywo (WWW, fix28).
+  server->on("/api/weather_alert_status", HTTP_GET, []() {
+    String body = String("{\"coords_ready\":") + (userLatLonValid || userLocator.length() >= 4 ? "true" : "false") +
+                  ",\"fetch_ok\":" + (lastWeatherAlertFetchOk ? "true" : "false") +
+                  ",\"fetch_error\":\"" + weatherAlertLastFetchError + "\"" +
+                  ",\"fetch_url\":\"" + weatherAlertLastFetchUrl + "\"" +
+                  ",\"storm_enabled\":" + (weatherAlertStormEnabled ? "true" : "false") +
+                  ",\"wind_enabled\":" + (weatherAlertWindEnabled ? "true" : "false") +
+                  ",\"snow_enabled\":" + (weatherAlertSnowEnabled ? "true" : "false") +
+                  ",\"storm\":" + (weatherAlertInfo.storm ? "true" : "false") +
+                  ",\"wind\":" + (weatherAlertInfo.wind ? "true" : "false") +
+                  ",\"snow\":" + (weatherAlertInfo.snow ? "true" : "false") +
+                  ",\"active\":" + (weatherAlertInfo.active ? "true" : "false") +
+                  ",\"gust_ms\":" + String(weatherAlertInfo.gustMs, 1) +
+                  ",\"snow_cm\":" + String(weatherAlertInfo.snowCm, 1) +
+                  ",\"precip_mm\":" + String(weatherAlertInfo.precipMm, 1) +
+                  ",\"weather_code\":" + String(weatherAlertInfo.weatherCode) +
+                  ",\"updated_ms\":" + String(weatherAlertInfo.updatedMs) + "}";
+    server->send(200, "application/json", body);
+  });
+
+  // Usuwa ekran powitalny (przywraca domyslna wiadomosc z autorstwem).
+  server->on("/welcome_clear", HTTP_POST, []() {
+    removeOldWelcomeVariants();
+    if (preferences != nullptr) preferences->putBool("user_welcome", false);
+    server->send(200, "application/json", "{\"status\":\"ok\"}");
+  });
+
+  // Podglad wgranej tapety (dla WWW).
+  server->on("/wallpaper_preview", HTTP_GET, []() {
+    String path = findWallpaperPath();
+    if (path.length() > 0 && streamLittleFsFile(path.c_str(), "image/*", 0)) return;
+    server->send(404, "text/plain", "no wallpaper");
+  });
+
+  // Usuwa tapete (przywraca czarne tlo zegara).
+  server->on("/wallpaper_clear", HTTP_POST, []() {
+    removeOldWallpaperVariants();
+    wallpaperPath = "";
+    wallpaperEnabled = false;
+    if (preferences) {
+      preferences->putBool(NVS_KEY_WALLPAPER_ENABLED, wallpaperEnabled);
+      preferences->putString(NVS_KEY_WALLPAPER_PATH, wallpaperPath);
+    }
+    if (currentScreen == SCREEN_HAM_CLOCK) clockMonoGeneration = 0;
+    server->send(200, "application/json", "{\"status\":\"ok\"}");
+  });
+
+  // Wlacza/wylacza tapete bez usuwania pliku. POST ?enabled=1|0 lub bez
+  // parametru (wowczas przełącza stan na przeciwny - uzywa przycisk WWW).
+  server->on("/wallpaper_toggle", HTTP_POST, []() {
+    if (server->hasArg("enabled")) {
+      wallpaperEnabled = (server->arg("enabled") != "0");
+    } else {
+      wallpaperEnabled = !wallpaperEnabled;
+    }
+    if (wallpaperEnabled) {
+      wallpaperPath = findWallpaperPath();   // odswiez sciezke gdy plik jest
+    } else {
+      wallpaperPath = "";
+    }
+    if (preferences) {
+      preferences->putBool(NVS_KEY_WALLPAPER_ENABLED, wallpaperEnabled);
+      preferences->putString(NVS_KEY_WALLPAPER_PATH, wallpaperPath);
+    }
+    if (currentScreen == SCREEN_HAM_CLOCK) clockMonoGeneration = 0;
+    server->send(200, "application/json", "{\"status\":\"ok\",\"enabled\":" +
+                 String(wallpaperEnabled ? "true" : "false") + "}");
+  });
+
+  // Podglad ikony alertu pogodowego (WWW). type=storm|wind|snow.
   server->on("/wxicon_preview", HTTP_GET, []() {
     String type = server->arg("type");
-    String path = (type == "wind") ? weatherIconWindPath : weatherIconStormPath;
+    String path = (type == "wind") ? weatherIconWindPath
+                : (type == "snow") ? weatherIconSnowPath : weatherIconStormPath;
     if (LittleFS.exists(path)) {
       String lc = path;
       lc.toLowerCase();
@@ -27029,67 +33694,32 @@ void setupWebServer() {
 
   // Przywraca domyslna ikone alertu pogodowego (usuwa wgrana grafike).
   server->on("/wxicon_reset", HTTP_POST, []() {
-    bool storm = (server->arg("type") != "wind");
-    removeOldWxIconVariants(storm);
-    if (storm) {
+    String type = server->arg("type");
+    int which = (type == "wind") ? 1 : (type == "snow") ? 2 : 0;
+    removeOldWxIconVariants(which);
+    if (which == 0) {
       weatherIconStormPath = "/icon50/burza.bmp";
       if (preferences) preferences->putString(NVS_KEY_WX_ICON_STORM, weatherIconStormPath);
-    } else {
+    } else if (which == 1) {
       weatherIconWindPath = "/icon50/wiatr.bmp";
       if (preferences) preferences->putString(NVS_KEY_WX_ICON_WIND, weatherIconWindPath);
+    } else {
+      weatherIconSnowPath = "/icon50/snieg.bmp";
+      if (preferences) preferences->putString(NVS_KEY_WX_ICON_SNOW, weatherIconSnowPath);
     }
     server->send(200, "application/json", "{\"status\":\"ok\"}");
-  });
-
-  // Podglad wgranej grafiki ekranu powitalnego (dla WWW - zakladka TFT).
-  server->on("/welcome_preview", HTTP_GET, []() {
-    static const char *wcands[] = {
-      "/welcome.png", "/welcome.jpg", "/welcome.jpeg", "/welcome.bmp"};
-    for (const char *c : wcands) {
-      if (LittleFS.exists(c)) {
-        String lc = String(c);
-        lc.toLowerCase();
-        const char *ct = lc.endsWith(".png") ? "image/png"
-                       : lc.endsWith(".bmp") ? "image/bmp" : "image/jpeg";
-        // no-cache: obrazki podmieniane uploadem (URL z ?t= w WWW).
-        if (streamLittleFsFile(c, ct, 0)) return;
-        break;
-      }
-    }
-    server->send(404, "text/plain", "no welcome image");
-  });
-
-  // Podglad aktualnego ekranu startowego (dla WWW - zakladka Linki).
-  server->on("/splash_preview", HTTP_GET, []() {
-    static const char *cands[] = {
-      "/splash.png", "/splash.jpg", "/splash.jpeg", "/splash.bmp",
-      "/splash_16bit.bmp", "/splash16.bmp", "/icon50/splash.bmp",
-      "/boot.bmp", "/boot.png", "/logo.bmp", "/logo.png",
-      "/start.bmp", "/start.png"};
-    for (const char *c : cands) {
-      if (LittleFS.exists(c)) {
-        String lc = String(c);
-        lc.toLowerCase();
-        const char *ct = lc.endsWith(".png") ? "image/png"
-                       : lc.endsWith(".bmp") ? "image/bmp" : "image/jpeg";
-        // no-cache: obrazki podmieniane uploadem (URL z ?t= w WWW).
-        if (streamLittleFsFile(c, ct, 0)) return;
-        break;
-      }
-    }
-    server->send(404, "text/plain", "no splash");
   });
 
   // Prosty formularz do uploadu mapy
   server->on("/upload", HTTP_GET, []() {
     String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'></head><body>";
-    html += "<h1>Wgraj nowÄ… mapÄ™ BMP</h1>";
+    html += "<h1>Wgraj nową mapę BMP</h1>";
     html += "<form method='POST' action='/upload/bmp' enctype='multipart/form-data'>";
     html += "<input type='file' name='file' accept='.bmp'><br><br>";
-    html += "<input type='submit' value='Wgraj mapÄ™'>";
+    html += "<input type='submit' value='Wgraj mapę'>";
     html += "</form>";
     html += "<p>Rozmiar: 480x320 px</p>";
-    html += "<p><a href='/'>â† PowrĂłt</a></p>";
+    html += "<p><a href='/'>← Powrót</a></p>";
     html += "</body></html>";
     server->send(200, "text/html; charset=utf-8", html);
   });
@@ -27435,7 +34065,7 @@ String getMainHTML() {
       <div class="row" style="margin-top:8px">
         <div class="field"><label>Min. odstep czasowy (sek)</label><input id="aprs_alert_min_sec" type="number" min="0" max="3600"></div>
         <div class="field"><label>Czas wyswietlania ekranu (sek)</label><input id="aprs_alert_screen_sec" type="number" min="3" max="300"></div>
-        <div class="field"><label>Max dystans alertu (km)</label><input id="aprs_alert_distance_km" type="number" min="1" max="5000"></div>
+        <div class="field"><label>Dystans alertu stacji ruchomych (km)</label><input id="aprs_alert_distance_km" type="number" min="0.1" max="500" step="0.1"></div>
       </div>
     </div>
     <div class="panel">
@@ -27443,14 +34073,20 @@ String getMainHTML() {
       <div class="row" style="margin-top:8px">
         <label class="check"><input id="weather_alert_storm_enabled" type="checkbox"> Alert o mozliwych burzach</label>
         <label class="check"><input id="weather_alert_wind_enabled" type="checkbox"> Alert o silnym wiatrze</label>
+        <label class="check"><input id="weather_alert_snow_enabled" type="checkbox"> Alert o opadach sniegu</label>
       </div>
       <div class="row" style="margin-top:8px">
         <div class="field"><label>Prog wiatru (m/s)</label><input id="weather_alert_wind_threshold_ms" type="number" min="1" max="60" step="0.1"></div>
+        <div class="field"><label>Prog sniegu (cm)</label><input id="weather_alert_snow_threshold_cm" type="number" min="0.1" max="20" step="0.1"></div>
         <div class="field"><label>Endpoint open-meteo (URL)</label><input id="openmeteo_url" type="text" placeholder="https://api.open-meteo.com/v1/forecast"></div>
       </div>
     </div>
     <div class="panel">
-      <h2>LED Alert</h2>
+      <h2>Alert - LED i buzzer</h2>
+      <div class="row">
+        <label class="check"><input id="enable_buzzer_alert" type="checkbox"> Buzzer alert wlaczony</label>
+        <label class="check"><input id="aprs_buzzer_noc" type="checkbox" onchange="if(this.checked){$('enable_buzzer_alert').checked=false;}"> Buzzer NOC (cichy, 1 pik dla alertow APRS)</label>
+      </div>
       <div class="row">
         <label class="check"><input id="enable_led_alert" type="checkbox"> LED alert wlaczony</label>
       </div>
@@ -27522,7 +34158,7 @@ String getMainHTML() {
         <div class="field"><label>Czcionka zegara (0-14)</label><input id="clock_font" type="number" min="0" max="14"></div>
       </div>
       <div class="row" style="margin-top:8px">
-        <label class="check"><input id="tft_invert" type="checkbox"> Odwrocone kolory TFT</label>
+        <label class="check"><input id="tft_invert" type="checkbox"> Normalne kolory TFT (ekran nie w negatywie)</label>
       </div>
     </div>
     <div class="panel">
@@ -27608,6 +34244,17 @@ String getMainHTML() {
         </div>
       </div>
       <div class="row">
+        <div class="field" style="grid-column:1/-1">
+          <label>Napisz do LOGGER (systemowa klawiatura telefonu)</label>
+          <div style="display:flex;gap:8px">
+            <input id="ble_cmd" type="text" placeholder="np. LOGGER CALL  lub  SP9ABC  lub  OK" autocomplete="off">
+            <button style="flex:0 0 auto;white-space:nowrap" onclick="bleSendCmd()">Wyślij</button>
+          </div>
+          <div id="ble_cmd_resp" style="font-size:12px;color:var(--good)"></div>
+          <span class="hint" style="color:#94a3b8;font-size:12px">Dziala bez BLE - telefon i zegarek musza byc w tej samej sieci WiFi. Komendy: <b>LOGGER CALL/RSTS/RSTR/FREQ/NAME/QTH</b>, <b>L:CALL</b>... Potem pisz znaki; <b>OK</b> = zatwierdz, <b>BACK</b> = kasuj, <b>X</b> = anuluj, <b>TAB</b> = nastepne pole.</span>
+        </div>
+      </div>
+      <div class="row">
         <div class="field"><label>Pojemnosc akumulatora (mAh)</label><input id="battery_mah" type="number" min="100" max="50000" step="50" value="3000"></div>
         <div class="field"><label>Typ akumulatora</label><input id="battery_type" type="text" maxlength="24" placeholder="np. 18650 Li-ion"></div>
         <div class="field"><label>Modul ladowania</label>
@@ -27626,7 +34273,21 @@ String getMainHTML() {
             <option value="11">CN3791</option>
             <option value="12">IP5306</option>
             <option value="13">IP5328</option>
-            <option value="14">Inny / brak</option>
+            <option value="14">MH-CD42</option>
+            <option value="15">TP5100</option>
+            <option value="16">CN3163</option>
+            <option value="17">CN3085</option>
+            <option value="18">CN3046</option>
+            <option value="19">LTC4054</option>
+            <option value="20">ME4054</option>
+            <option value="21">IP2325</option>
+            <option value="22">BQ25895</option>
+            <option value="23">BQ25601</option>
+            <option value="24">BQ24195</option>
+            <option value="25">SY6912</option>
+            <option value="26">LT3652</option>
+            <option value="27">CN3302</option>
+            <option value="28">Inny / brak</option>
           </select>
         </div>
       </div>
@@ -27703,7 +34364,9 @@ const SCREENS = [
   ['dxcluster','DX Cluster'],['aprsis','APRS-IS'],['aprsradar','APRS Radar'],
   ['weather','Pogoda'],['weatherforecast','Prognoza'],['pota','POTA'],
   ['hamalert','HamAlert'],['pskmap','PSK Map'],['systeminfo','Informacje systemowe'],
-  ['matrix','Matrix'],['iss','ISS'],['off','Wylaczony']
+  ['matrix','Matrix'],['iss','ISS'],['radiosondy','Radiosondy'],
+  ['station','Stacja'],['logger','Logger QSO'],['warunki','Warunki'],['grayline','Gray-line'],['moon','Ksiezyc / EME'],
+  ['off','Wylaczony']
 ];
 const $=id=>document.getElementById(id);
 const val=(id,v)=>{ $(id).value=v??''; };
@@ -27729,7 +34392,7 @@ function getTabKeyword(n){return{dashboard:'pulpit',station:'stacja',services:'u
 
 function buildScreenOrderSelects(){
   const c=$('screenOrderRow'); c.innerHTML='';
-  for(let i=0;i<14;i++){
+  for(let i=0;i<19;i++){
     const d=document.createElement('div'); d.className='field';
     let opts=''; SCREENS.forEach(([v,l])=>{ opts+='<option value="'+v+'">'+l+'</option>'; });
     d.innerHTML='<label>Poz. '+(i+1)+'</label><select id="screen_'+i+'">'+opts+'</select>';
@@ -27748,12 +34411,22 @@ function fillForm(cfg){
   if(cfg.bat_cal_v>=3&&cfg.bat_cal_v<=4.5){val('bat_cal_v',Number(cfg.bat_cal_v).toFixed(2));}
   val('battery_mah',cfg.battery_mah); val('charger_module',cfg.charger_module);
   val('battery_type',cfg.battery_type);
+  const $cmd=$('ble_cmd');if($cmd){$cmd.addEventListener('keydown',function(e){if(e.key==='Enter')bleSendCmd();});}
+  function bleSendCmd(){
+    const inp=$('ble_cmd');const resp=$('ble_cmd_resp');if(!inp)return;
+    const v=inp.value.trim();if(!v){if(resp){resp.textContent='';}return;}
+    fetch('/api/ble',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:v})})
+      .then(r=>{if(resp){resp.textContent=r.ok?'OK: '+v:'Blad ('+r.status+')';inp.value='';}})
+      .catch(e=>{if(resp){resp.textContent='Blad: '+e;}});
+  }
   val('bat_now',(cfg.sys_vcc&&cfg.sys_vcc>1)?cfg.sys_vcc.toFixed(2)+' V':'-');
   val('timezone',cfg.timezone); val('openwebrx_url',cfg.openwebrx_url);
   val('weather_key',cfg.weather_key); val('n2yo_key',cfg.n2yo_key);
   chk('weather_alert_storm_enabled',cfg.weather_alert_storm_enabled);
   chk('weather_alert_wind_enabled',cfg.weather_alert_wind_enabled);
+  chk('weather_alert_snow_enabled',cfg.weather_alert_snow_enabled);
   val('weather_alert_wind_threshold_ms',cfg.weather_alert_wind_threshold_ms);
+  val('weather_alert_snow_threshold_cm',cfg.weather_alert_snow_threshold_cm);
   val('openmeteo_url',cfg.openmeteo_url||'https://api.open-meteo.com/v1/forecast');
   val('qrz_user',cfg.qrz_user); val('qrz_pass',cfg.qrz_pass);
   if($('qrzStatus')) $('qrzStatus').textContent=cfg.qrz_status?('Status: '+cfg.qrz_status):'';
@@ -27791,7 +34464,9 @@ function fillForm(cfg){
   val('aprs_alert_min_sec',cfg.aprs_alert_min_sec);
   val('aprs_alert_screen_sec',cfg.aprs_alert_screen_sec);
   val('aprs_alert_distance_km',cfg.aprs_alert_distance_km);
-  // LED Alert
+  // LED / Buzzer Alert
+  chk('enable_buzzer_alert',cfg.enable_buzzer_alert);
+    chk('aprs_buzzer_noc',cfg.aprs_buzzer_noc);
   chk('enable_led_alert',cfg.enable_led_alert);
   val('led_alert_duration_ms',cfg.led_alert_duration_ms);
   val('led_alert_blink_ms',cfg.led_alert_blink_ms);
@@ -27899,11 +34574,15 @@ function buildFromForm(){
     aprs_alert_wx_enabled:$('aprs_alert_wx_enabled').checked,
     weather_alert_storm_enabled:$('weather_alert_storm_enabled').checked,
     weather_alert_wind_enabled:$('weather_alert_wind_enabled').checked,
+    weather_alert_snow_enabled:$('weather_alert_snow_enabled').checked,
     weather_alert_wind_threshold_ms:(parseFloat(gstr('weather_alert_wind_threshold_ms'))||12.0),
+    weather_alert_snow_threshold_cm:(parseFloat(gstr('weather_alert_snow_threshold_cm'))||0.3),
     openmeteo_url:(gstr('openmeteo_url')||'https://api.open-meteo.com/v1/forecast'),
     aprs_alert_min_sec:gint('aprs_alert_min_sec',60),
     aprs_alert_screen_sec:gint('aprs_alert_screen_sec',30),
     aprs_alert_distance_km:parseFloat(gstr('aprs_alert_distance_km'))||100,
+    enable_buzzer_alert:$('enable_buzzer_alert').checked,
+    aprs_buzzer_noc:$('aprs_buzzer_noc').checked,
     enable_led_alert:$('enable_led_alert').checked,
     led_alert_duration_ms:gint('led_alert_duration_ms',5000),
     led_alert_blink_ms:gint('led_alert_blink_ms',250),
@@ -27937,7 +34616,7 @@ function buildFromForm(){
     touch_swap:$('touch_swap').checked,
     touch_invx:$('touch_invx').checked,
     touch_invy:$('touch_invy').checked,
-    screen_order:Array.from({length:14},(_,i)=>{const s=$('screen_'+i);return s?s.value:'off';})
+    screen_order:Array.from({length:17},(_,i)=>{const s=$('screen_'+i);return s?s.value:'off';})
   };
 }
 
@@ -28171,30 +34850,33 @@ void uiTaskLoop(void *parameter) {
       uiPendingAnyScreenRedraw = false;
       portEXIT_CRITICAL(&uiPendingRedrawMux);
 
-      if (pendingAnyScreen && currentScreen == (ScreenType)pendingAnyScreenId && !inMenu && !aprsAlertScreenActive && !qrzPopupActive && !gpsScreenActive) {
+      if (pendingAnyScreen && currentScreen == (ScreenType)pendingAnyScreenId && !inMenu && !aprsAlertScreenActive && !qrzPopupActive && !gpsScreenActive && !aprsMsgHistoryActive) {
         drawScreen((ScreenType)pendingAnyScreenId);
       }
 
       // Dodatkowe sprawdzenia dla konkretnych ekranĂłw tylko gdy pendingAnyScreen nie byĹ‚o true
       if (!pendingAnyScreen) {
-        if (pendingScreen1 && currentScreen == SCREEN_HAM_CLOCK && !inMenu && !aprsAlertScreenActive) {
+        if (pendingScreen1 && currentScreen == SCREEN_HAM_CLOCK && !inMenu && !aprsAlertScreenActive && !aprsMsgHistoryActive) {
           drawScreen(SCREEN_HAM_CLOCK);
         }
-        if (pendingScreen2 && currentScreen == SCREEN_DX_CLUSTER && !inMenu && !aprsAlertScreenActive && !qrzPopupActive) {
+        if (pendingScreen2 && currentScreen == SCREEN_DX_CLUSTER && !inMenu && !aprsAlertScreenActive && !qrzPopupActive && !aprsMsgHistoryActive) {
           drawScreen(SCREEN_DX_CLUSTER);
         }
-        if (pendingScreen7 && currentScreen == SCREEN_POTA_CLUSTER && !inMenu && !aprsAlertScreenActive && !qrzPopupActive) {
+        if (pendingScreen7 && currentScreen == SCREEN_POTA_CLUSTER && !inMenu && !aprsAlertScreenActive && !qrzPopupActive && !aprsMsgHistoryActive) {
           drawScreen(SCREEN_POTA_CLUSTER);
         }
-        if (pendingScreen6 && (currentScreen == SCREEN_APRS_IS || currentScreen == SCREEN_APRS_RADAR) && !inMenu && !aprsAlertScreenActive && !qrzPopupActive) {
+        if (pendingScreen6 && (currentScreen == SCREEN_APRS_IS || currentScreen == SCREEN_APRS_RADAR) && !inMenu && !aprsAlertScreenActive && !qrzPopupActive && !aprsMsgHistoryActive) {
           drawScreen(currentScreen);
         }
       }
 
-      if (aprsAlertDrawPending) {
+      // Nie nadpisuj popupu odpowiedzi ani historii nowym alertem (uzytkownik
+      // odpowiada / przeglada historie). Alert poczeka w aprsAlertPending* i
+      // zostanie wyswietlony po zamknieciu popupu/historii.
+      if (aprsAlertDrawPending && !aprsReplyPopupActive && !aprsMsgHistoryActive) {
         APRSStation pendingStation;
         portENTER_CRITICAL(&aprsAlertPendingMux);
-        pendingStation = aprsAlertPendingStation;
+        aprsStationCopy(pendingStation, aprsAlertPendingStation);
         aprsAlertDrawPending = false;
         portEXIT_CRITICAL(&aprsAlertPendingMux);
         ALERT_Screen(pendingStation);
@@ -28216,10 +34898,28 @@ void uiTaskLoop(void *parameter) {
       }
       alarmRingTimeoutCheck();
       updateGpsScreen();
+
+      // Popup APRS REPLY: wynik asynchronicznego lookupu znaku (SZUKAJ) przychodzi
+      // do qrzCache z loopTask (loop()). Przerysowujemy popup TYLKO raz, kiedy
+      // lookup sie zakonczyl - bez tego caly ekran (fillScreen) migal w kazdej
+      // iteracji tej petli. W trakcie szukania ekran nie wymaga odswiezania,
+      // bo ostatni stan "Szukanie znaku..." pozostaje aktualny.
+      if (aprsReplyPopupActive && aprsReplyLookupActive && aprsReplyLookupDone && !aprsReplyLookupDrawn) {
+        aprsReplyLookupDrawn = true;
+        aprsReplyDrawPopup();
+      }
+
       handleTouchNavigation();
+
+      // Wejście BLE -> LOGGER (znaki/komendy z telefonu). Przetwarzane tu, w
+      // kontekście UI (pod tftLock) - nigdy w callbacku BLE.
+      loggerProcessBtAction();
       
-      // Rysuj wygaszacz gdy jest aktywny
-      if (screenSaverActive && !screenSaverMenuActive && !alarmRingScreenActive) {
+      // Rysuj zegar w trybie uspienia ekranu (ladny zegarek na srodku)
+      // albo wygaszacz, gdy jest aktywny.
+      if (screenSleepActive) {
+        drawSleepClock();
+      } else if (screenSaverActive && !screenSaverMenuActive && !alarmRingScreenActive) {
         drawScreenSaver();
       }
     }
@@ -28239,7 +34939,7 @@ void uiTaskLoop(void *parameter) {
       lastScreenSaverCheckMs = now;
     }
 
-    if (tftAutoSwitchEnabled && tftInitialized && !inMenu && !aprsAlertScreenActive && !gpsScreenActive && !touchCalActive && !brightnessMenuActive && !callsignColorMenuActive && !clockColorMenuActive && !alarmMenuActive && !qrzPopupActive) {
+    if (tftAutoSwitchEnabled && tftInitialized && !inMenu && !aprsAlertScreenActive && !aprsMsgHistoryActive && !gpsScreenActive && !touchCalActive && !brightnessMenuActive && !callsignColorMenuActive && !clockColorMenuActive && !alarmMenuActive && !qrzPopupActive) {
       unsigned long nowSwitch = millis();
       if (tftAutoSwitchLastMs == 0 || tftAutoSwitchLastScreen != currentScreen) {
         tftAutoSwitchLastMs = nowSwitch;
@@ -28266,12 +34966,35 @@ void uiTaskLoop(void *parameter) {
         lastWifiBarsRefreshMs = now;
         drawWifiBarsQuickUpdate();
       }
-      if (tftInitialized && currentScreen == SCREEN_HAM_CLOCK && !inMenu && !aprsAlertScreenActive && !gpsScreenActive) {
+      if (tftInitialized && currentScreen == SCREEN_HAM_CLOCK && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive && !weatherAlertScreenActive && !gpsScreenActive && !screenSleepActive) {
+        // Maly zegar HH:MM w naglowku (przy ikonie GPS) - odswiez po zmianie minuty.
+        if (now - lastScreen1HeaderMinuteCheckMs >= 1000) {
+          lastScreen1HeaderMinuteCheckMs = now;
+          struct tm hdrTm;
+          if (getLocalTime(&hdrTm, 0)) {
+            uint8_t hdrMinute = (uint8_t)(hdrTm.tm_hour * 60 + hdrTm.tm_min);
+            if (hdrMinute != lastScreen1HeaderMinute) {
+              lastScreen1HeaderMinute = hdrMinute;
+              // fix35: maly zegar HH:MM (przy ikonie GPS) rysowany wprost przy
+              // zmianie minuty. Nie polega na screen1HeaderNeedsRedraw - ta
+              // flaga bywa czyszczona w innych miejscach (np. tryb ODDYCHANIE
+              // co 50 ms), przez co maly zegar potrafil stac w miejscu.
+              if (screen1ClockStyle == 1) {
+                drawHeaderTime(TFT_BLACK, TFT_RADIO_ORANGE);
+              } else {
+                drawHeaderTime(HC_CYAN, HC_BG);
+              }
+            }
+          }
+        }
         if (screen1ClockStyle == 1) {
           updateScreen1ClockClassic();
           updateScreen1HeaderClassic();
         } else {
-          if (now - lastScreen1UpdateMs > 1000) {
+          // W trybie ODDYCHANIE odswiezaj co 50 ms (plynna zmiana jasnosci),
+          // inaczej starczy co sekunde.
+          unsigned long clockUpdInterval = (clockColorMode == CLOCK_COLOR_BREATH) ? 50UL : 1000UL;
+          if (now - lastScreen1UpdateMs >= clockUpdInterval) {
             updateScreen1ClockModern();
             updateScreen1HeaderModern();
             lastScreen1UpdateMs = now;
@@ -28279,7 +35002,7 @@ void uiTaskLoop(void *parameter) {
         }
       }
 
-      if (tftInitialized && currentScreen == SCREEN_DX_CLUSTER && !inMenu && !aprsAlertScreenActive && !qrzPopupActive) {
+      if (tftInitialized && currentScreen == SCREEN_DX_CLUSTER && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive && !qrzPopupActive) {
         if (now - lastScreenUpdate > 100) {
           updateScreen2Data();
           lastScreenUpdate = now;
@@ -28292,7 +35015,7 @@ void uiTaskLoop(void *parameter) {
         // }
       }
 
-      if (tftInitialized && currentScreen == SCREEN_POTA_CLUSTER && !inMenu && !aprsAlertScreenActive && !qrzPopupActive) {
+      if (tftInitialized && currentScreen == SCREEN_POTA_CLUSTER && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive && !qrzPopupActive) {
         if (now - lastScreen7UpdateMs > 200) {
           updateScreen7Data();
           lastScreen7UpdateMs = now;
@@ -28305,7 +35028,7 @@ void uiTaskLoop(void *parameter) {
         }
       }
 
-      if (tftInitialized && currentScreen == SCREEN_HAMALERT_CLUSTER && !inMenu && !aprsAlertScreenActive && !qrzPopupActive) {
+      if (tftInitialized && currentScreen == SCREEN_HAMALERT_CLUSTER && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive && !qrzPopupActive) {
         if (now - lastScreen8UpdateMs > 200) {
           updateScreen8Data();
           lastScreen8UpdateMs = now;
@@ -28318,21 +35041,50 @@ void uiTaskLoop(void *parameter) {
         }
       }
 
-      if (tftInitialized && (currentScreen == SCREEN_APRS_IS || currentScreen == SCREEN_APRS_RADAR) && !inMenu && !aprsAlertScreenActive) {
+      if (tftInitialized && (currentScreen == SCREEN_APRS_IS || currentScreen == SCREEN_APRS_RADAR) && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
         if (now - lastScreenUpdate > 100) {
           updateScreen6Data();
           lastScreenUpdate = now;
         }
       }
 
-      if (tftInitialized && currentScreen == SCREEN_SUN_SPOTS && !inMenu && !aprsAlertScreenActive) {
-        if (now - lastScreen3UpdateMs > 1000) {
-          updateScreen3Data();
-          lastScreen3UpdateMs = now;
+      if (tftInitialized && currentScreen == SCREEN_SUN_SPOTS && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
+        // Mape pobiera task tla (propMapFetchBgTask) - UI sie nie blokuje.
+        if (propMapFetchDone) {
+          propMapFetchDone = false;
+          drawScreen(SCREEN_SUN_SPOTS);   // nowa mapa / blad gotowy do pokazania
+        } else if (propMapFetching && !propMapFetchBusy) {
+          if (!propMapFetchReq && propMapFetchTaskHandle != nullptr) {
+            propMapFetchReq = true;       // popros task tla o pobranie
+          }
+          // Status "LADOWANIE..." - rysuj max co 300 ms (updateScreen3Data
+          // rysuje cale tlo mapy przy zmianie sygnatury i jest dosc drogie).
+          if (now - lastScreen3UpdateMs > 300) {
+            lastScreen3UpdateMs = now;
+            updateScreen3Data();
+          }
+        } else if (propMapReady && propMapFetchTaskHandle != nullptr && !propMapFetchBusy && !propMapFetchReq) {
+          // Zmienila sie godzina UTC albo region (GPS/lokator) - odswiez mape w tle.
+          // Godzine porownuj TYLKO gdy RTC jest zsynchronizowane (propUtcHour() >= 0);
+          // bez RTC nie ma sensu refetchowac - mapa z godzina 12 zostaje jedna.
+          // Klucz musi byc ten sam, ktory zapisuje fetchPropagationMap()
+          // (propMapHourKey) - inaczej porownanie nigdy sie nie zgadza.
+          int utcH = propUtcHour();
+          bool hourChanged = (utcH >= 0) && (propMapUtcHour != propMapHourKey(utcH));
+          // Region dotyczy tylko HF (dr2w.de) - tropocast ma jedna mape na swiat.
+          bool regionChanged = (propMapMode != 1) && (propMapRegionUsed != propRegionIndex);
+          if (hourChanged || regionChanged) {
+            propMapFetchReq = true;
+          }
+        } else {
+          if (now - lastScreen3UpdateMs > 1000) {
+            updateScreen3Data();
+            lastScreen3UpdateMs = now;
+          }
         }
       }
 
-      if (tftInitialized && currentScreen == SCREEN_BAND_INFO && !inMenu && !aprsAlertScreenActive) {
+      if (tftInitialized && currentScreen == SCREEN_BAND_INFO && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
         if (now - lastScreen4UpdateMs > 1000) {
           updateScreen4Data();
           lastScreen4UpdateMs = now;
@@ -28347,7 +35099,7 @@ void uiTaskLoop(void *parameter) {
 
       if (tftInitialized &&
           (currentScreen == SCREEN_WEATHER_DSP || currentScreen == SCREEN_WEATHER_FORECAST) &&
-          !inMenu && !aprsAlertScreenActive) {
+          !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
         if (now - lastScreen5UpdateMs > 1000) {
           updateScreen5Data();
           lastScreen5UpdateMs = now;
@@ -28364,12 +35116,39 @@ void uiTaskLoop(void *parameter) {
         }
       }
 
-      if (tftInitialized && currentScreen == SCREEN_MATRIX_CLOCK && !inMenu && !aprsAlertScreenActive) {
+      if (tftInitialized && currentScreen == SCREEN_MATRIX_CLOCK && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
         updateScreen10();
       }
 
-      if (tftInitialized && currentScreen == SCREEN_SYSTEM_INFO && !inMenu && !aprsAlertScreenActive) {
+      if (tftInitialized && currentScreen == SCREEN_SYSTEM_INFO && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
         updateSystemInfo();
+      }
+
+      if (tftInitialized && currentScreen == SCREEN_WARUNKI && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
+        updateWarunkiData();
+      }
+      if (tftInitialized && currentScreen == SCREEN_GRAYLINE && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
+        updateGrayLineData();
+      }
+      if (tftInitialized && currentScreen == SCREEN_MOON && !inMenu && !aprsMsgHistoryActive && !aprsAlertScreenActive) {
+        updateMoonData();
+      }
+
+      // Alert burzy geomagnetycznej (Kp >= 5) - krotki toast na dole.
+      {
+        static unsigned long lastKpCheck = 0;
+        if (now - lastKpCheck > 1000) {
+          lastKpCheck = now;
+          int kpNow = propagationData.valid ? propagationData.kindex.toInt() : 0;
+          if (kpNow >= 5 && !kpAlertActive) {
+            kpAlertActive = true;
+            kpAlertUntilMs = now + 10000UL;
+            drawScreen(currentScreen);
+          } else if (kpAlertActive && (long)(now - kpAlertUntilMs) >= 0) {
+            kpAlertActive = false;
+            drawScreen(currentScreen);
+          }
+        }
       }
 
       // Auto-odswiezanie ekranu PSK (tryb HTTP). drawPskMap() wolane bylo tylko
@@ -28377,7 +35156,7 @@ void uiTaskLoop(void *parameter) {
       // nigdy nie odpalal i ekran zamarzal na danych z chwili wejscia. Wolamy
       // periodycznie, ale tylko gdy minie interwal i nie trwa backoff po 429
       // (inaczej pelne przerysowanie powtarzaloby sie w kolko).
-      if (tftInitialized && currentScreen == SCREEN_PSK_MAP && !inMenu &&
+      if (tftInitialized && currentScreen == SCREEN_PSK_MAP && !inMenu && !aprsMsgHistoryActive &&
           !pskMapMenuOpen && !aprsAlertScreenActive && !pskMqttEnabled &&
           pskAutoRefreshMinutes > 0 && lastPskFetchMs != 0) {
         unsigned long pskIntervalMs = (unsigned long)pskAutoRefreshMinutes * 60UL * 1000UL;
@@ -28397,7 +35176,7 @@ void uiTaskLoop(void *parameter) {
       // Ciezkie fetche (historia 3 MB / LOWCY 1.3 MB) sa przeniesione do
       // osobnego taska (sondeFetchBgTask) - UI nie czeka, wiec dotyk i wyjscie
       // dzialaja. Task ustawia sondeFetchBgDone, tu tylko przerysowujemy.
-      if (tftInitialized && currentScreen == SCREEN_RADIOSONDE && !inMenu &&
+      if (tftInitialized && currentScreen == SCREEN_RADIOSONDE && !inMenu && !aprsMsgHistoryActive &&
           !sondeMenuActive && !sondeDetailActive && !aprsAlertScreenActive &&
           (lastSondeAttemptMs != 0 || sondeHistNeedsFetch || sondeHuntNeedsFetch)) {
         bool hist = (radiosondeMode == "history");
@@ -28477,12 +35256,30 @@ void uiTaskLoop(void *parameter) {
     // (fillScreen + pushSprite 480x320) dotkniecie trafialo w okno, w ktorym
     // XPT2046 nie byl odpytywany.
     if (currentScreen == SCREEN_APRS_RADAR && tftInitialized && !inMenu &&
-        !screenSleepActive && !bootSequenceActive &&
+        !screenSleepActive && !bootSequenceActive && !aprsAlertScreenActive &&
+        !weatherAlertScreenActive && !aprsReplyPopupActive && !aprsMsgHistoryActive &&
         (millis() - screenSleepLastActivityMs) > 500) {
       static unsigned long lastAprsRadarTickMs = 0;
       if (now - lastAprsRadarTickMs >= 100) {
         lastAprsRadarTickMs = now;
         aprsRadarTick();
+      }
+    }
+
+    // Dynamiczne odswiezanie ekranu ISS (co ~1 s) - w UI_Task, PO odczycie
+    // dotyku (wzorzec jak animacja radaru APRS). loopTask tylko ustawia
+    // issDynamicUiPending; render do sprite + pushSprite 480x320 robimy TU,
+    // zeby dotyk (XPT2046, wspolna magistrala SPI) nie byl glodzony podczas
+    // transferu klatki.
+    if (currentScreen == SCREEN_ISS_PASS_TRACKING && tftInitialized && !inMenu &&
+        !screenSleepActive && !aprsAlertScreenActive && issDynamicUiPending &&
+        (millis() - screenSleepLastActivityMs) > 500) {
+      static unsigned long lastIssUiDrawMs = 0;
+      unsigned long nw = millis();
+      if (nw - lastIssUiDrawMs >= 1000) {
+        lastIssUiDrawMs = nw;
+        issDynamicUiPending = false;
+        updateIssDynamicDisplay();
       }
     }
 
@@ -28533,6 +35330,9 @@ bool pskFetchAllowed(unsigned long now) {
 }
 
 bool fetchPskReporterData() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   if (!wifiConnected) return false;
 
   static WiFiClientSecure pskSecureClient;
@@ -28543,11 +35343,10 @@ bool fetchPskReporterData() {
   // retrieve.pskreporter.info/query jest martwy (Cloudflare 522/523 = brak
   // originu) i zwracal 0 bajtow, przez co mapa zostawala pusta. pskreporter.info
   // zwraca te sama (JSON) odpowiedz i dziala.
-  String baseUrl = pskCustomUrl.length() > 0 ? pskCustomUrl : "https://pskreporter.info/query?";
-  // Auto-upgrade HTTP do HTTPS dla bezpieczeĹ„stwa
-  if (baseUrl.startsWith("http://")) {
-    baseUrl = "https://" + baseUrl.substring(7);
-  }
+  // DomyĹ›lnie plain HTTP (pskreporter.info odpowiada na http:// bez TLS,
+  // wiec nie zuzywamy ~40 KB DRAM na mbedTLS). Użytkownik moze ustawic wlasny
+  // adres w panelu WWW (takze https://) - wtedy uzyjemy WiFiClientSecure.
+  String baseUrl = pskCustomUrl.length() > 0 ? pskCustomUrl : "http://pskreporter.info/query?";
   String url = baseUrl;
   // Upewnij siÄ™ ĹĽe URL koĹ„czy siÄ™ ? lub &
   if (!url.endsWith("?") && !url.endsWith("&")) {
@@ -28585,7 +35384,10 @@ bool fetchPskReporterData() {
 
   // Wybierz klienta na podstawie protokołu HTTP/HTTPS
   bool useHttps = url.startsWith("https://");
-  http.setTimeout(15000);
+  // Krotki timeout: fetchPskReporterData() jest wolany z UI_Task (dotyk mapy,
+  // auto-refresh). Z 15 s pojedyncze zapytanie moglo "zamrazac" ekran na wiele
+  // sekund, gdy API/siecenia zwalnialo. PSKReporter zwykle odpowiada w <2 s.
+  http.setTimeout(5000);
   if (useHttps) {
     pskSecureClient.setInsecure();
     http.begin(pskSecureClient, url);
@@ -29603,12 +36405,15 @@ void handlePskMapTouch(uint16_t x, uint16_t y) {
       // backoffu po 429). Nie polegamy na bramce drawPskMap, bo przy
       // auto-refresh=0 zaleznosc od interwalu blokowalaby pobranie danych.
       Serial.printf("[PSK] Before drawPskMap, pskMapMenuOpen=%d\n", pskMapMenuOpen);
+      // ZAPISZ zawsze resetuje spoty na mapie (automatycznie czysci dotychczasowy
+      // zestaw tak jak przycisk RESET). Dzieki temu po zapisaniu ustawien mapa
+      // jest pusta i od razu zbiera swieze spoty z nowa konfiguracja - bez
+      // pozostalych starych kresek z poprzedniego filtra.
+      resetPskMapSpots();
       if (pskFilterChanged) {
         // Stary filtr uniewaznia spoty - czyscimy mape. W trybie MQTT nowy temat
         // subskrybujemy w loopPskMqtt (desired != subscribed), a tu tylko
         // wymuszamy pelne przerysowanie bez resztek starego pasma.
-        pskSpotCount = 0;
-        lastPskSpotCount = 0;
         if (!pskMqttEnabled) lastPskFetchMs = 0;  // HTTP: pobierz od razu nowy filtr
         Serial.println("[PSK] Zmiana filtra - czyszcze mape i wymuszam odswiezenie");
       }
@@ -29846,21 +36651,25 @@ bool fetchIssTLE() {
     return false;
   }
 
-  WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM!)
-  client.setInsecure();
+  // TLE pobieramy przez PLAIN HTTP (celestrak.org i amsat.org odpowiadaja na
+  // http:// kodem 200) - nie potrzebujemy TLS, wiec nie zuzywamy ~40 KB DRAM
+  // na kontekst mbedTLS. Dzieki temu TLE odswieza sie takze przy niskim
+  // heapie (~29 KB), gdzie wczesniej guard 55 KB blokowal pobieranie i ISS
+  // "zamarzal" po pewnym czasie. NetGuard tez nie jest tu potrzebny.
+  WiFiClient client;
 
   String name, l1, l2;
   bool got = false;
 
   const char *textUrls[] = {
-    "https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE",
-    "https://www.amsat.org/tle/current/nasabare.txt",
+    "http://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE",
+    "http://www.amsat.org/tle/current/nasabare.txt",
   };
   const char *textNames[] = { "celestrak", "amsat" };
   for (int i = 0; i < 2 && !got; i++) {
     HTTPClient http;
     http.begin(client, textUrls[i]);
-    http.setTimeout(10000);
+    http.setTimeout(8000);
     http.addHeader("User-Agent", "ESP32-HAM-CLOCK/1.2 (TLE fetch)");
     int code = http.GET();
     if (code == 200) {
@@ -29878,39 +36687,47 @@ bool fetchIssTLE() {
     vTaskDelay(pdMS_TO_TICKS(1));  // yield/watchdog miedzy probami
   }
 
-  // Trzecie zrodlo: SatNOGS (JSON) - tablica z tle0/tle1/tle2.
-  if (!got) {
-    HTTPClient http;
-    http.begin(client, "https://db.satnogs.org/api/tle/?norad_cat_id=25544");
-    http.setTimeout(10000);
-    int code = http.GET();
-    if (code == 200) {
-      DynamicJsonDocument filter(256);
-      filter[0]["tle0"] = true; filter[0]["tle1"] = true; filter[0]["tle2"] = true;
-      DynamicJsonDocument doc(1024);
-      DeserializationError err = deserializeJson(doc, *http.getStreamPtr(), DeserializationOption::Filter(filter));
-      if (!err) {
-        JsonArray arr = doc.as<JsonArray>();
-        if (arr.size() > 0) {
-          String t0 = arr[0]["tle0"] | "";
-          String t1 = arr[0]["tle1"] | "";
-          String t2 = arr[0]["tle2"] | "";
-          t0.trim(); t1.trim(); t2.trim();
-          if (t1.startsWith("1 25544") && t2.startsWith("2 25544") &&
-              t1.length() >= 60 && t2.length() >= 60) {
-            name = (t0.length() > 0) ? t0 : "ISS (ZARYA)";
-            l1 = t1; l2 = t2;
-            got = true;
-            Serial.println("[ISS TLE] Zrodlo OK: satnogs");
+  // Trzecie zrodlo: SatNOGS (JSON) - tablica z tle0/tle1/tle2. HTTPS-only,
+  // wiec uzywamy TLS i wracamy do guarda 45 KB (mbedTLS jest tu konieczny).
+  if (!got && ESP.getFreeHeap() >= 45000) {
+    NetGuard netGuard;
+    if (!netGuard.acquired()) {
+      Serial.println("[ISS TLE] TLS zajete - skip satnogs");
+    } else {
+      WiFiClientSecure clientTls;
+      clientTls.setInsecure();
+      HTTPClient http;
+      http.begin(clientTls, "https://db.satnogs.org/api/tle/?norad_cat_id=25544");
+      http.setTimeout(8000);
+      int code = http.GET();
+      if (code == 200) {
+        DynamicJsonDocument filter(256);
+        filter[0]["tle0"] = true; filter[0]["tle1"] = true; filter[0]["tle2"] = true;
+        DynamicJsonDocument doc(1024);
+        DeserializationError err = deserializeJson(doc, *http.getStreamPtr(), DeserializationOption::Filter(filter));
+        if (!err) {
+          JsonArray arr = doc.as<JsonArray>();
+          if (arr.size() > 0) {
+            String t0 = arr[0]["tle0"] | "";
+            String t1 = arr[0]["tle1"] | "";
+            String t2 = arr[0]["tle2"] | "";
+            t0.trim(); t1.trim(); t2.trim();
+            if (t1.startsWith("1 25544") && t2.startsWith("2 25544") &&
+                t1.length() >= 60 && t2.length() >= 60) {
+              name = (t0.length() > 0) ? t0 : "ISS (ZARYA)";
+              l1 = t1; l2 = t2;
+              got = true;
+              Serial.println("[ISS TLE] Zrodlo OK: satnogs");
+            }
           }
+        } else {
+          Serial.printf("[ISS TLE] satnogs: blad JSON: %s\n", err.c_str());
         }
       } else {
-        Serial.printf("[ISS TLE] satnogs: blad JSON: %s\n", err.c_str());
+        Serial.printf("[ISS TLE] satnogs: HTTP kod %d\n", code);
       }
-    } else {
-      Serial.printf("[ISS TLE] satnogs: HTTP kod %d\n", code);
+      http.end();
     }
-    http.end();
   }
 
   if (!got) {
@@ -30108,19 +36925,19 @@ void calculateIssTrajectorySGP4() {
 // czasie AOS. Uzupelnia issPassVisStart/VisEnd/Duration/Mag. Gdy sie nie uda,
 // zostaja zera - UI pokaze "widoczny: --". Wywolywane po udanym radiopasses.
 static void fetchIssVisualPassesFromN2yo() {
+  // n2yo.com odpowiada tez na plain HTTP (bez TLS) - dziala przy ~29 KB RAM.
   if (n2yoApiKey.length() == 0 || WiFi.status() != WL_CONNECTED) return;
 
   double userLatLocal = userLatLonValid ? userLat : 52.40;
   double userLonLocal = userLatLonValid ? userLon : 16.92;
 
-  WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
-  client.setInsecure();
+  WiFiClient client;
   HTTPClient http;
-  String url = "https://api.n2yo.com/rest/v1/satellite/visualpasses/25544/" +
+  String url = "http://api.n2yo.com/rest/v1/satellite/visualpasses/25544/" +
                String(userLatLocal, 4) + "/" + String(userLonLocal, 4) + "/0/2/0/" +
                "&apiKey=" + n2yoApiKey;
   http.begin(client, url);
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   int httpCode = http.GET();
   if (httpCode != 200) {
     Serial.printf("[ISS PASS n2yo] visualpasses HTTP kod: %d\n", httpCode);
@@ -30181,6 +36998,7 @@ static void fetchIssVisualPassesFromN2yo() {
 // samemu przez SGP4 na ESP32 - przewidywanie robi ich serwer. Po sukcesie
 // dociaga tez widocznosc (visualpasses). Zwraca true przy sukcesie.
 bool fetchIssNextPassFromN2yo() {
+  // n2yo.com odpowiada tez na plain HTTP - bez TLS, dziala przy ~29 KB RAM.
   if (n2yoApiKey.length() == 0 || WiFi.status() != WL_CONNECTED) {
     return false;
   }
@@ -30188,17 +37006,16 @@ bool fetchIssNextPassFromN2yo() {
   double userLatLocal = userLatLonValid ? userLat : 52.40;
   double userLonLocal = userLatLonValid ? userLon : 16.92;
 
-  WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
-  client.setInsecure();
+  WiFiClient client;
   HTTPClient http;
   // radiopasses (nie visualpasses) - nie wymaga, ĹĽeby ISS byĹ‚ oĹ›wietlony
   // sĹ‚oĹ„cem/obserwator w ciemnoĹ›ci, tylko elewacji > min_elevation.
   // Parametry: {id}/{lat}/{lng}/{alt}/{dni}/{min_elevacja}
-  String url = "https://api.n2yo.com/rest/v1/satellite/radiopasses/25544/" +
+  String url = "http://api.n2yo.com/rest/v1/satellite/radiopasses/25544/" +
                String(userLatLocal, 4) + "/" + String(userLonLocal, 4) + "/0/2/5/" +
                "&apiKey=" + n2yoApiKey;
   http.begin(client, url);
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   int httpCode = http.GET();
 
   bool ok = false;
@@ -30287,6 +37104,15 @@ bool fetchIssNextPassFromN2yo() {
 // istniejacym UI/JSON), JAK I liste issPassAos/Los/MaxEl[ISS_MAX_PASSES],
 // dzieki czemu UI moze pokazac kilka kolejnych przelotow.
 void updateIssNextPassEstimate() {
+  // Skan SGP4 do przodu (okno 6 h co 30 s) jest kosztowny i blokuje ISS_Task.
+  // UI potrafi ustawic issForceNextPassRefresh przy kazdym rysowaniu ekranu ISS,
+  // co dawalo kilka obliczen w jednej sekundzie ("[ISS PASS] Start szukania..."
+  // w kolko). Ograniczamy do jednego przeliczenia na 60 s.
+  static unsigned long lastEstimateMs = 0;
+  unsigned long nowMs = millis();
+  if (lastEstimateMs != 0 && (nowMs - lastEstimateMs) < 60000UL) return;
+  lastEstimateMs = nowMs;
+
   Serial.println("[ISS PASS] Start szukania nastepnych przelotow (nextpass)...");
   if (issTleMutex == NULL || xSemaphoreTake(issTleMutex, pdMS_TO_TICKS(500)) != pdTRUE) {
     Serial.println("[ISS PASS] Nie udalo sie wziac muteksu TLE - pomijam ten cykl");
@@ -30419,32 +37245,28 @@ void updateIssNextPassEstimate() {
 
 
 void fetchIssData() {
-  if (WiFi.status() != WL_CONNECTED) {
-    // Skip HTTP request but continue - allow existing data to be displayed
-    // Do NOT return - this would block the entire ISS data loop
-    return;
-  }
-
   double userLatLocal = userLatLonValid ? userLat : 52.40;
   double userLonLocal = userLatLonValid ? userLon : 16.92;
 
   bool gotPosition = false;
   double newLat = 0, newLng = 0, newAlt = 0, newSpeed = 0;
 
-  // Static WiFiClientSecure - reuse zamiast tworzyc nowy za kazdym razem.
-  // Nowy WiFiClientSecure = nowy kontekst TLS (~20KB) za kazdym wywolaniem,
-  // co przy krotkim interwale wyczerpywalo pamiec ESP32 i crashowalo.
-  static WiFiClientSecure issSecureClient;
-  issSecureClient.setInsecure();
+  // Czesc ONLINE (n2yo/wheretheiss, oba obsluguja plain HTTP) - bez TLS,
+  // wiec dziala nawet przy niskim wolnym RAM (~29 KB). TLS istnial tu wczesniej
+  // i wymagal ~40-45 KB DRAM + NetGuard; teraz gniazdo plain jest tanie.
+  bool canFetchOnline = WiFi.status() == WL_CONNECTED;
+  if (canFetchOnline) {
+    { // Static WiFiClient - reuse zamiast tworzyc nowy za kazdym razem.
+      static WiFiClient issOnlineClient;
 
   // Jesli klucz n2yo jest dostepny, uzyj ich API do pozycji ISS
   if (n2yoApiKey.length() > 0) {
     HTTPClient http;
-    http.setTimeout(10000);
-    String url = "https://api.n2yo.com/rest/v1/satellite/positions/25544/" +
+    http.setTimeout(8000);
+    String url = "http://api.n2yo.com/rest/v1/satellite/positions/25544/" +
                  String(userLatLocal, 4) + "/" + String(userLonLocal, 4) + "/0/1/&apiKey=" + n2yoApiKey;
     Serial.printf("[ISS] Pobieram pozycje z n2yo.com...\n");
-    http.begin(issSecureClient, url);
+    http.begin(issOnlineClient, url);
     int httpCode = http.GET();
     if (httpCode == 200) {
       DynamicJsonDocument doc(1024);
@@ -30471,8 +37293,8 @@ void fetchIssData() {
   // Fallback na wheretheiss.at jesli n2yo nie dal pozycji
   if (!gotPosition) {
     HTTPClient http;
-    http.setTimeout(10000);
-    http.begin(issSecureClient, "https://api.wheretheiss.at/v1/satellites/25544");
+    http.setTimeout(8000);
+    http.begin(issOnlineClient, "http://api.wheretheiss.at/v1/satellites/25544");
     int httpCode = http.GET();
     if (httpCode == 200) {
       DynamicJsonDocument doc(1024);
@@ -30487,6 +37309,28 @@ void fetchIssData() {
       }
     }
     http.end();
+  }
+
+    } // static issOnlineClient
+  }   // if (canFetchOnline)
+
+  // Fallback lokalny SGP4: gdy online nie dal pozycji (brak WiFi, niski heap,
+  // timeout, blad API). Liczymy wprost z TLE - nie wymaga sieci ani TLS,
+  // wiec "odczyt ISS" dziala TAKZE przy ~29 KB wolnego RAM.
+  if (!gotPosition && issTleValid) {
+    time_t nowEpoch = time(nullptr);
+    if (nowEpoch >= 1704067200) {  // realny czas z NTP (>= 2024-01-01)
+      if (issTleMutex && xSemaphoreTake(issTleMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        issSat.findsat((unsigned long)nowEpoch);
+        newLat = issSat.satLat;
+        newLng = issSat.satLon;
+        newAlt = issSat.satAlt;
+        newSpeed = 0;  // Sgp4 nie liczy wektora predkosci w tym API
+        gotPosition = true;
+        Serial.printf("[ISS] pozycja z lokalnego SGP4: lat=%.4f lng=%.4f alt=%.1f\n", newLat, newLng, newAlt);
+        xSemaphoreGive(issTleMutex);
+      }
+    }
   }
 
   if (gotPosition) {
@@ -30547,6 +37391,9 @@ void fetchIssData() {
 }
 
 String lookupIssCountryFromCoords(double lat, double lng) {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return String();
   // Zwracamy PUSTY string dla PRZEJĹšCIOWYCH niepowodzeĹ„ (brak WiFi, bĹ‚Ä…d
   // sieci, timeout, bĹ‚Ä…d parsowania) - to sygnaĹ‚ dla wywoĹ‚ujÄ…cego "nic siÄ™
   // nie zmieniĹ‚o, zachowaj poprzedniÄ… wartoĹ›Ä‡", zamiast nadpisywaÄ‡ dobrze
@@ -30560,74 +37407,123 @@ String lookupIssCountryFromCoords(double lat, double lng) {
     return "";
   }
 
-  // BigDataCloud's free "reverse-geocode-client" endpoint is restricted by
-  // their Fair Use Policy to genuine browser/GPS clients only - calls from
-  // a server or embedded device (like here, looking up an arbitrary
-  // satellite ground-track position rather than the device's own location)
-  // get rejected outright with HTTP 400, which is exactly what the serial
-  // log showed every single time. OpenStreetMap's Nominatim reverse
-  // geocoding API is free, needs no key, and is fine with this kind of use
-  // as long as we stay around ~1 request/second and identify ourselves via
-  // User-Agent - both easily satisfied here (one lookup every 15s).
-  WiFiClientSecure client;   // lokalny: zwalnia bufor TLS (DRAM)
-  client.setInsecure();
+  // Guard pamieci: Nominatim robi HTTPS z NOWYM lokalnym WiFiClientSecure
+  // (nowy kontekst TLS ~20-40KB), wiec przy stluczonym heapie mbedtls zwraca
+  // -32512 (SSL Memory allocation failed) -> HTTP -1. Dlatego glownym zrodlem
+  // kraju jest BigDataCloud - dziala po PLAIN HTTP (bez mbedTLS, bez blokady
+  // RAM), wiec odczyt kraju dziala nawet z aktywnym BLE (~20 KB wolnego DRAM).
 
+  // BigDataCloud nie wymaga klucza/UA i zwraca HTTP 200 (countryName/
+  // countryCode, np. "Polska"/"PL"); nad oceanem puste countryName.
   HTTPClient http;
   String langParam = tftLangToCode(tftLanguage);
-  String url = "https://nominatim.openstreetmap.org/reverse?format=json&lat=" +
-               String(lat, 4) + "&lon=" + String(lng, 4) +
-               "&zoom=3&accept-language=" + langParam;
+  String reverseUrl = "?latitude=" + String(lat, 4) +
+                      "&longitude=" + String(lng, 4) +
+                      "&localityLanguage=" + langParam;
 
-  http.begin(client, url);
-  // 3s timeout, single attempt, no retry - a longer timeout/retry here
-  // ended up starving OTHER concurrent connections (weather, callook) of
-  // the ESP32's shared, limited pool of sockets/TLS memory, since only one
-  // WiFi radio and socket pool is shared across every task on the device.
-  // Keeping this call short and single-shot leaves the rest of the system
-  // room to breathe; a missed lookup here just tries again in 15s anyway.
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  http.setRedirectLimit(2);
   http.setTimeout(3000);
   http.addHeader("User-Agent", "ESP32-HAM-CLOCK/1.2 (ISS pass tracker)");
+  http.begin(String("http://api.bigdatacloud.net/data/reverse-geocode-client") + reverseUrl);
+
   int httpCode = http.GET();
+  String result = "";
 
   // Trzy rĂłĹĽne, rozrĂłĹĽnialne wyniki:
   // - ""            = przejĹ›ciowe niepowodzenie - zachowaj poprzedniÄ… wartoĹ›Ä‡
   // - "OCEAN"       = zapytanie siÄ™ udaĹ‚o, ale nie ma kraju pod tym punktem
   // - nazwa kraju   = zapytanie siÄ™ udaĹ‚o i znaleziono kraj
-  String result;
   if (httpCode == 200) {
     WiFiClient *stream = http.getStreamPtr();
 
-    // Filtr - interesuje nas wyĹ‚Ä…cznie nazwa kraju; reszta odpowiedzi
-    // Nominatim (adres, granice, id OSM itd.) i tak jest pomijana, wiÄ™c
-    // rozmiar caĹ‚ej odpowiedzi nie ma znaczenia dla maĹ‚ego bufora poniĹĽej.
-    DynamicJsonDocument filter(128);
-    filter["address"]["country"] = true;
-    filter["address"]["country_code"] = true;
-
-    DynamicJsonDocument doc(512);
+    // Filtr: interesuja nas tylko countryName/countryCode. Odpowiedz BDC
+    // zawiera tez miasta, plusCode, timezone itd. - bez filtra bufor 1024 B
+    // (i ~1 KB RAM na wewnetrzny heap) potrafil nie wystarczyc: w logu
+    // "[ISS COUNTRY] blad parsowania JSON: NoMemory". Z filtrem wystarcza
+    // niewielki bufor, a strumien i tak jest odczytywany tylko do tych pol.
+    DynamicJsonDocument filter(64);
+    filter["countryName"] = true;
+    filter["countryCode"] = true;
+    DynamicJsonDocument doc(256);
     DeserializationError error = deserializeJson(doc, *stream, DeserializationOption::Filter(filter));
 
     if (!error) {
-      // Nad otwartym oceanem Nominatim odpowiada poprawnie (HTTP 200), ale
-      // bez pola "country" w adresie - to jest faktyczny, potwierdzony ocean.
-      String country = doc["address"]["country"] | "";
-      String countryCode = doc["address"]["country_code"] | "";
+      String country = doc["countryName"] | "";
+      String countryCode = doc["countryCode"] | "";
       countryCode.toUpperCase();
       if (country.length() > 0) {
         country.toUpperCase();
         result = country;
         issCountryCode = countryCode; // np. "PL", "DE", "US"
       } else {
+        // Nad otwartym oceanem BDC nie daje countryName, ale w "locality"
+        // podaje np. "Ocean Spokojny" / "Polynesia..." - potraktuj brak
+        // country jako potwierdzony ocean.
         result = "OCEAN";
         issCountryCode = "";
       }
     } else {
-      result = ""; // przejĹ›ciowy bĹ‚Ä…d parsowania - zachowaj poprzedniÄ… wartoĹ›Ä‡
       Serial.printf("[ISS COUNTRY] blad parsowania JSON: %s\n", error.c_str());
     }
   } else {
-    result = ""; // przejĹ›ciowy bĹ‚Ä…d HTTP - zachowaj poprzedniÄ… wartoĹ›Ä‡
-    Serial.printf("[ISS COUNTRY] HTTP kod: %d (oczekiwano 200)\n", httpCode);
+    // BDC padĹ‚ (rate limit/migawka) - sprĂłbuj zapasowo Nominatim po https,
+    // ale tylko gdy mamy RAM na kontekst TLS. Nominatim wymaga https
+    // (http:// daje 301 i HTTPClient NIE potrafi zmienic protokoĹ‚u w
+    // redirect, co wczeĹ›niej ladowalo "HTTP kod: 301" na stale).
+    http.end();
+    if (ESP.getFreeHeap() >= 45000) {
+      result = lookupIssCountryNominatimFallback(lat, lng);
+    } else {
+      Serial.printf("[ISS COUNTRY] BDC HTTP %d (oczekiwano 200), fallback TLS pominiety (RAM)\n", httpCode);
+    }
+    return result;
+  }
+  http.end();
+  return result;
+}
+
+// Zapasowe reverse-geocode: OSM Nominatim po https. Wymaga kontekstu TLS
+// (~40 KB DRAM), wiec wywolywany tylko gdy jest dostatecznie duzo RAM.
+String lookupIssCountryNominatimFallback(double lat, double lng) {
+  String langParam = tftLangToCode(tftLanguage);
+  String url = "/reverse?format=json&lat=" +
+               String(lat, 4) + "&lon=" + String(lng, 4) +
+               "&zoom=3&accept-language=" + langParam;
+
+  HTTPClient http;
+  WiFiClientSecure clientSecure;
+  clientSecure.setInsecure();
+  http.begin(clientSecure, String("https://nominatim.openstreetmap.org") + url);
+  http.setTimeout(3000);
+  http.addHeader("User-Agent", "ESP32-HAM-CLOCK/1.2 (ISS pass tracker)");
+  int httpCode = http.GET();
+
+  String result = "";
+  if (httpCode == 200) {
+    WiFiClient *stream = http.getStreamPtr();
+    DynamicJsonDocument filter(128);
+    filter["address"]["country"] = true;
+    filter["address"]["country_code"] = true;
+    DynamicJsonDocument doc(512);
+    DeserializationError error = deserializeJson(doc, *stream, DeserializationOption::Filter(filter));
+    if (!error) {
+      String country = doc["address"]["country"] | "";
+      String countryCode = doc["address"]["country_code"] | "";
+      countryCode.toUpperCase();
+      if (country.length() > 0) {
+        country.toUpperCase();
+        result = country;
+        issCountryCode = countryCode;
+      } else {
+        result = "OCEAN";
+        issCountryCode = "";
+      }
+    } else {
+      Serial.printf("[ISS COUNTRY] fallback blad parsowania JSON: %s\n", error.c_str());
+    }
+  } else {
+    Serial.printf("[ISS COUNTRY] fallback Nominatim HTTP kod: %d\n", httpCode);
   }
   http.end();
   return result;
@@ -30670,6 +37566,8 @@ static const uint16_t ISS_COL_DIM     = 0x9D98; // #9fb0c6
 static const uint16_t ISS_COL_FAINT   = 0x6BF2; // #6c7d94
 static const uint16_t ISS_COL_LAND    = 0x2A47; // #2a4a3c (kontynenty)
 static const uint16_t ISS_COL_GRID    = 0x198A; // #1c3350 (siatka mapy)
+static const uint16_t ISS_COL_LAND_NIGHT  = 0x1123; // ciemny lad (noc)
+static const uint16_t ISS_COL_WATER_NIGHT = 0x0043; // ciemna woda (noc)
 
 static const uint16_t ISS_MAP_WATER = 0x00C6; // #021836 wody
 static const uint16_t ISS_MAP_RING  = 0x18C3; // pierscienie radaru
@@ -30764,13 +37662,42 @@ static bool issDrawFlagToSprite(const String &cc, int x, int y) {
 // LittleFS i bez dekodowania obrazu na urzadzeniu.
 static void issDrawWorldMap(int mx, int my, int mw, int mh) {
   const int bw = ISS_WORLDMASK_W, bh = ISS_WORLDMASK_H;
+  // Terminator (dzien/noc): punkt podsoneczny z biezacego UTC - bez sieci.
+  struct tm sunTm;
+  bool haveSun = hamUtcNow(sunTm);
+  double sunDeclDeg = 0.0, sunSubLon = 0.0;
+  if (haveSun) hamSubsolar(sunTm, sunDeclDeg, sunSubLon);
+  double declRad = sunDeclDeg * HF_D2R;
   for (int y = 0; y < mh; y++) {
     uint16_t sy = (uint16_t)((uint32_t)y * bh / mh);
+    double lat = 90.0 - ((double)y + 0.5) / mh * 180.0;
+    double latRad = lat * HF_D2R;
+    bool allDay = true, allNight = false;
+    double halfAngle = 180.0;
+    if (haveSun) {
+      double denom = cos(latRad) * cos(declRad);
+      double C = (fabs(denom) < 1e-9) ? 999.0 : -tan(latRad) * tan(declRad);
+      if (C >= 1.0) { allDay = false; allNight = true; }
+      else if (C <= -1.0) { allDay = true; allNight = false; }
+      else { allDay = false; allNight = false; halfAngle = acos(C) * HF_R2D; }
+    }
     for (int x = 0; x < mw; x++) {
       uint16_t sx = (uint16_t)((uint32_t)x * bw / mw);
       uint32_t idx = (uint32_t)sy * bw + sx;
       bool land = (ISS_WORLDMASK[idx >> 3] >> (7 - (idx & 7))) & 1;
-      issSprite.drawPixel(mx + x, my + y, land ? ISS_COL_LAND : ISS_MAP_WATER);
+      bool day = true;
+      if (haveSun) {
+        if (allNight) day = false;
+        else if (!allDay) {
+          double lon = -180.0 + ((double)x + 0.5) / mw * 360.0;
+          double dd = fabs(lon - sunSubLon);
+          if (dd > 180.0) dd = 360.0 - dd;
+          day = (dd < halfAngle);
+        }
+      }
+      uint16_t color = land ? (day ? ISS_COL_LAND : ISS_COL_LAND_NIGHT)
+                            : (day ? ISS_MAP_WATER : ISS_COL_WATER_NIGHT);
+      issSprite.drawPixel(mx + x, my + y, color);
     }
   }
   issSprite.drawRect(mx, my, mw, mh, ISS_COL_BORDER);
@@ -31064,6 +37991,10 @@ static void issRenderFrame(double lat, double lng, double alt, double speed,
   issSprite.drawString("RADAR AZYMUT / ELEWACJA", RCX, 308, 1);
   issSprite.setTextDatum(TL_DATUM);
 
+  // Przejrzyste (konturowe) strzałki nawigacji ekranów - tutaj, bo klatka ISS
+  // jest pełnoekranowa i co ~1 s pushSprite() by je zamazywał.
+  drawNavArrowsSpriteOutline(issSprite, navArrowColor());
+
   // Wypchnij cala klatke jednym transferem (bez migotania).
   issSprite.pushSprite(0, 0);
 }
@@ -31113,6 +38044,38 @@ static void issDrawFrameFromState() {
     xSemaphoreGive(issDataMutex);
   } else {
     return;
+  }
+
+  // Plyna interpolacja SGP4 miedzy odswiezeniami fetchIssData() co 30 s:
+  // ikona satelity na mapie i kropka na radarze poruszaja sie co 1 s zamiast
+  // "skakac" co pol minuty. Pozycje liczymy tylko do RYSOWANIA (lat/lng/alt),
+  // nie nadpisujac globalnego stanu issLat/issLng (ten aktualizuje issTask).
+  if (hasData && issTleValid) {
+    time_t nowEpoch = time(nullptr);
+    if (nowEpoch >= 1704067200) {  // realny czas z NTP/GPS (>= 2024-01-01)
+      if (issTleMutex && xSemaphoreTake(issTleMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        issSat.site(userLatLonValid ? userLat : 52.40,
+                    userLatLonValid ? userLon : 16.92, 0.0);
+        issSat.findsat((unsigned long)nowEpoch);
+        lat = issSat.satLat;
+        lng = issSat.satLon;
+        alt = issSat.satAlt;
+        dist = issSat.satDist;
+        az = issSat.satAz;
+        double homeLatR = (userLatLonValid ? userLat : 52.40) * DEG_TO_RAD;
+        double issLatR = lat * DEG_TO_RAD;
+        double homeLonR = (userLatLonValid ? userLon : 16.92) * DEG_TO_RAD;
+        double issLonR = lng * DEG_TO_RAD;
+        double cos_g = sin(homeLatR) * sin(issLatR)
+                     + cos(homeLatR) * cos(issLatR) * cos(issLonR - homeLonR);
+        if (cos_g > 1.0) cos_g = 1.0;
+        if (cos_g < -1.0) cos_g = -1.0;
+        double r_iss = 6371.0 + alt;
+        double num = r_iss * cos_g - 6371.0;
+        el = atan2(num, sqrt(r_iss * r_iss * (1 - cos_g * cos_g))) * RAD_TO_DEG;
+        xSemaphoreGive(issTleMutex);
+      }
+    }
   }
 
   issRenderFrame(lat, lng, alt, speed, dist, az, el, country, cc, hasData,
@@ -31197,6 +38160,9 @@ static const char *sondeModeLabel() {
 // zapamietujac do SONDE_HIST_MAX_SONDES najblizszych sond (posortowanych wg
 // odleglosci od QTH), kazda z max SONDE_HIST_MAX_POINTS punktow.
 static bool fetchRadiosondeHistory() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   unsigned long nowMs = millis();
   if (lastSondeHistAttemptMs != 0 && (nowMs - lastSondeHistAttemptMs) < SONDE_FETCH_MIN_INTERVAL_MS) {
     return sondeHistCount > 0;
@@ -31365,6 +38331,9 @@ static bool fetchRadiosondeHistory() {
 // Pobiera sondy z SondeHub (API v2) na podstawie pozycji QTH i promienia.
 // Odpowiedz regionalna jest mala (<8 kB) - parsujemy bez filtra JSON.
 static bool fetchRadiosondeData() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   unsigned long nowMs = millis();
   if (lastSondeAttemptMs != 0 && (nowMs - lastSondeAttemptMs) < SONDE_FETCH_MIN_INTERVAL_MS) {
     return sondeCount > 0;
@@ -31590,6 +38559,9 @@ static bool fetchRadiosondeData() {
 // HTTPClient wysyla "Accept-Encoding: identity", wiec dostajemy 1.3 MB raw -
 // tak jak w fetchRadiosondeHistory (3 MB). Odswiezanie rzadkie (5 min).
 static bool fetchSondeListenersData() {
+  // NetGuard: maks. 1 TLS naraz (patrz komentarz przy klasie NetGuard).
+  NetGuard netGuard;
+  if (!netGuard.acquired()) return false;
   unsigned long nowMs = millis();
   if (lastSondeHuntFetchMs != 0 && (nowMs - lastSondeHuntFetchMs) < SONDE_FETCH_MIN_INTERVAL_MS) {
     return sondeHunterCount > 0;
@@ -32105,6 +39077,16 @@ static void drawRadiosondeHistoryStatus() {
   tft.setTextDatum(TL_DATUM);
 }
 
+// Zleca pobranie zywych sond w tle (nie blokuje renderu). Gdy task tla
+// nie istnieje (fallback), pobiera synchroniznie.
+static void requestLiveFetchInBackground() {
+  if (sondeFetchTaskHandle != nullptr && !sondeFetchBgBusy) {
+    sondeFetchBgReqLive = true;
+  } else {
+    fetchRadiosondeData();
+  }
+}
+
 void drawRadiosondyScreen() {
   if (!tftInitialized) return;
   const bool classic = uiStyleClassic();
@@ -32124,9 +39106,9 @@ void drawRadiosondyScreen() {
       }
     }
   } else if (!sondeFetchedOnce || lastSondeFetchMs == 0) {
-    if (radiosondeEnabled) fetchRadiosondeData();
+    if (radiosondeEnabled) requestLiveFetchInBackground();
   } else if ((millis() - lastSondeFetchMs) >= SONDE_SCREEN_REFRESH_MS) {
-    if (radiosondeEnabled) fetchRadiosondeData();
+    if (radiosondeEnabled) requestLiveFetchInBackground();
   }
 
   // TrL OW C Y: dodatkowo pobierz pelna liste lowcow (dedykowane zrodlo
@@ -32295,6 +39277,9 @@ void drawRadiosondyScreen() {
       tft.setTextDatum(TL_DATUM);
     }
   }
+
+  // Przejrzyste (konturowe) strzałki nawigacji ekranów (kontur - bez zasłaniania mapy).
+  drawNavArrowsOutline(navArrowColor());
 }
 // Naglowek ekranu RADIOSONDY: hamburger + przycisk "sondehub.org >" OBOK niego
 // po lewej (zgodnie z wytyczna uzytkownika zamiast prawego rogu), tytul
@@ -32612,7 +39597,7 @@ typedef struct {
 } PskSpotMqtt;
 
 #define PSK_MQTT_SPOT_BUFFER_SIZE 30
-PskSpotMqtt pskMqttSpotBuffer[PSK_MQTT_SPOT_BUFFER_SIZE];
+PskSpotMqtt *pskMqttSpotBuffer = nullptr;  // PSRAM (fallback DRAM) - patrz pskMqttEnsureBuffer()
 int pskMqttSpotCount = 0;
 // Chroni pskMqttSpotBuffer/pskMqttSpotCount. Callback MQTT (uruchamiany przez
 // pskMqttClient.loop() w petli glownej) zapisuje, a procesor bufora (to samo
@@ -32773,6 +39758,7 @@ void pskMqttCallback(char* topic, byte* payload, unsigned int length) {
   // Dodaj do bufora. Budujemy wpis LOKALNIE (jego String-i rosna na stosie
   // callbacku), a dopiero gotowy wstawiamy pod mutexem - dzieki temu zadne
   // alokacje/deserializacje nie dzieja sie w trakcie trzymania blokady.
+  pskMqttEnsureBuffer();
   PskSpotMqtt entry;
   entry.callsign = String(sender);
   entry.lat = (float)lat;
@@ -32800,8 +39786,18 @@ void pskMqttCallback(char* topic, byte* payload, unsigned int length) {
 }
 
 // ĹÄ…czenie z MQTT z timeout i loop() - naprawia problem zawieszania
+// ~2.1 KB DRAM oszczedzone: bufor spotow MQTT w PSRAM (fallback DRAM).
+static void pskMqttEnsureBuffer() {
+  if (pskMqttSpotBuffer != nullptr) return;
+  pskMqttSpotBuffer = (PskSpotMqtt *)heap_caps_calloc(PSK_MQTT_SPOT_BUFFER_SIZE, sizeof(PskSpotMqtt), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (pskMqttSpotBuffer == nullptr) pskMqttSpotBuffer = (PskSpotMqtt *)calloc(PSK_MQTT_SPOT_BUFFER_SIZE, sizeof(PskSpotMqtt));
+  if (pskMqttSpotBuffer == nullptr) return;
+  for (int i = 0; i < PSK_MQTT_SPOT_BUFFER_SIZE; i++) new (&pskMqttSpotBuffer[i]) PskSpotMqtt();
+}
+
 void reconnectPskMqtt() {
   if (!wifiConnected) return;
+  pskMqttEnsureBuffer();
 
   unsigned long now = millis();
   // SprawdĹş czy minÄ…Ĺ‚ czas od ostatniej prĂłby
@@ -32905,6 +39901,7 @@ void processPskMqttBuffer() {
 // Kopiuje bufor MQTT do glownej tablicy spotow (KUMULUJE - nie nadpisuje).
 // WOLANE TYLKO Z UI_Task, tuz przed drawPskMap().
 void copyPskMqttToDisplay() {
+  pskMqttEnsureBuffer();  // moze byc wywolany zanim MQTT kiedykolwiek sie polaczyl
   if (pskMqttSpotCount == 0) return;
 
   if (pskMqttBufferMutex != NULL &&
@@ -32950,6 +39947,44 @@ void setupPskMqtt() {
 
 // ========== SETUP & LOOP ==========
 
+// Alokuje duze, stale tablice spotow/sond w PSRAM (8 MB) zeby nie obciazac
+// wewnetrznej DRAM (~62 KB), ktora jest krotka na WiFi/TLS/web server.
+// Fallback: jesli PSRAM niedostepny/alokacja nie powiedzie, robimy malloc
+// (DRAM) - dziala, ale mniej pamieci dla stack'ow i TLS.
+static void initBigBuffers() {
+  struct Buf { void **ptr; size_t bytes; const char *name; };
+  const Buf bufs[] = {
+    { (void**)&pskSpots,       sizeof(PskSpot) * PSK_MAX_SPOTS,             "pskSpots" },
+    { (void**)&spots,          sizeof(DXSpot) * MAX_SPOTS,                  "spots" },
+    { (void**)&potaSpots,      sizeof(DXSpot) * MAX_POTA_SPOTS,             "potaSpots" },
+    { (void**)&hamalertSpots,  sizeof(DXSpot) * MAX_POTA_SPOTS,             "hamalertSpots" },
+    { (void**)&sondeSpots,     sizeof(SondeSpot) * SONDE_MAX_FETCH,         "sondeSpots" },
+    { (void**)&sondeHunters,   sizeof(SondeHunter) * SONDE_MAX_HUNTERS,     "sondeHunters" },
+    { (void**)&sondeHist,      sizeof(SondeHistFlight) * SONDE_HIST_MAX_SONDES, "sondeHist" },
+  };
+  size_t totalPsram = 0, totalDram = 0;
+  for (const Buf &b : bufs) {
+    void *p = heap_caps_malloc(b.bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p) {
+      memset(p, 0, b.bytes);
+      *b.ptr = p;
+      totalPsram += b.bytes;
+      continue;
+    }
+    // Fallback do DRAM (zasilanie bez PSRAM / alokacja sie nie powiodla).
+    p = calloc(1, b.bytes);
+    if (!p) {
+      Serial.printf("[RAM] BLAD: nie mozna zaalokowac %s (%d B)!\n", b.name, (int)b.bytes);
+      continue;
+    }
+    *b.ptr = p;
+    totalDram += b.bytes;
+    Serial.printf("[RAM] %s: brak PSRAM - fallback DRAM (%d B)\n", b.name, (int)b.bytes);
+  }
+  Serial.printf("[RAM] Tablice spotow/sond: %d B PSRAM + %d B DRAM (fallback)\n",
+                (int)totalPsram, (int)totalDram);
+}
+
 void setup() {
   // Najpierw inicjalizacja Serial dla diagnostyki
   Serial.begin(115200);
@@ -32979,6 +40014,7 @@ void setup() {
     Serial.printf("[SETUP] Powod restartu: %s (%d)\n", rrName, (int)rr);
   }
   diagRecordReset();
+  diagReadCoreDump();
 
   // Disable brownout detector to prevent resets due to voltage drops.
   // Uwaga: na ESP32-S3 detektor brownoutu jest domyslnie WLACZONY i resetuje
@@ -32989,10 +40025,13 @@ void setup() {
     WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
   #endif
   
+  // Duze tablice spotow/sond przenosimy do PSRAM (oszczedza DRAM na WiFi/TLS).
+  initBigBuffers();
   // Zapisz czas startu systemu
   bootTimeMs = millis();
   
   // WyczyĹ›Ä‡ cache QRZ przy starcie (aby wymusiÄ‡ pobranie nowych danych z lat/lon)
+  qrzEnsureCache();  // bufor jest teraz w PSRAM - bez tego NULL deref na starcie (czarny ekran)
   for (int i = 0; i < QRZ_CACHE_SIZE; i++) {
     qrzCache[i].callsign = "";
     qrzCache[i].fetchedAtMs = 0;
@@ -33013,6 +40052,7 @@ void setup() {
 
   if (dxSpotsMutex == nullptr) {
     dxSpotsMutex = xSemaphoreCreateMutex();
+    aprsMsgHistoryMutex = xSemaphoreCreateMutex();
   }
 
   // Create mutex for ISS data protection
@@ -33029,6 +40069,11 @@ void setup() {
   // Mutex na bufor spotow MQTT (callback zapisuje, UI_Task kopiuje).
   if (pskMqttBufferMutex == nullptr) {
     pskMqttBufferMutex = xSemaphoreCreateMutex();
+  }
+
+  // Mutex na bufor mapy propagacji (task tla dekoduje, UI_Task rysuje).
+  if (propMapMux == nullptr) {
+    propMapMux = xSemaphoreCreateMutex();
   }
 
   // Mutex serializujacy dostep do TFT/SPI. TFT_eSPI nie jest bezpieczny
@@ -33059,7 +40104,7 @@ void setup() {
   batteryVoltage = readBatteryVoltage();
   if (batteryVoltage < 1.0f) { batteryVoltage = 0.0f; }  // brak akumulatora/dzielnika
   batteryPercentage = calculateBatteryPercentage(batteryVoltage);
-  batteryCharging = (batteryVoltage > 4.08f);
+  batteryCharging = (batteryVoltage > 3.9f);
   Serial.printf("[BATTERY] Init: %.3fV (%d%%) cal=%.4f off=%.3f %s\n",
                 batteryVoltage, batteryPercentage, batteryDividerCal, batteryVoltOffset,
                 batteryCharging ? "[CHARGING]" : "");
@@ -33137,22 +40182,55 @@ void setup() {
     Serial.printf("[PWR] LittleFS listing done: %.2f V\n", readBatteryVoltage());
 #endif
 #ifdef TFT_BOOT_VERBOSE
-    bool splashExists = LittleFS.exists("/splash.bmp");
     bool indexExists = LittleFS.exists("/index.html");
     bool mapaExists = LittleFS.exists("/mapa.bmp");
     bool pskMapExists = LittleFS.exists("/Mapa swiata.bmp");
-    Serial.printf("[LittleFS] /splash.bmp: %s\n", splashExists ? "YES" : "NO");
     Serial.printf("[LittleFS] /index.html: %s\n", indexExists ? "YES" : "NO");
     Serial.printf("[LittleFS] /mapa.bmp: %s\n", mapaExists ? "YES" : "NO");
     Serial.printf("[LittleFS] /Mapa swiata.bmp: %s\n", pskMapExists ? "YES" : "NO");
 #endif
     bootLogLine("LittleFS: OK");
+    // Strona WWW serwowana jest z LittleFS (pelny panel wielu zakladek) gdy plik
+    // istnieje - jak wczesniej. Wbudowany getMainHTML() tylko jako awaryjny
+    // fallback (np. gdy LittleFS nie ma /index.html, np. po kupieniu samego
+    // firmware bez LittleFS). NIE nadpisujemy pelnego panelu LittleFS.
+    if (!LittleFS.exists("/index.html")) {
+      File idx = LittleFS.open("/index.html", "w");
+      if (idx) {
+        String mainHtml = getMainHTML();
+        idx.write((const uint8_t *)mainHtml.c_str(), mainHtml.length());
+        idx.close();
+        bootLogLine("WWW: index.html stworzony z wbudowanego panelu (brak w LittleFS)");
+      } else {
+        Serial.println("[LittleFS] BŁĄD zapisu /index.html!");
+      }
+    }
   }
 
   bootLogLine("");
   bootLogLine("ESP32 DX Cluster Receiver");
   bootLogLine("==============================");
-  
+
+  // DIAGNOSTYKA: powod ostatniego resetu - pozwala odroznic brownout/panic/
+  // watchdog (restart w petli) od zwyklego resetu. Odczyt, nie zapisuje NVS.
+  {
+    const char* rstName = "UNKNOWN";
+    switch (esp_reset_reason()) {
+      case ESP_RST_POWERON:  rstName = "POWERON";  break;
+      case ESP_RST_EXT:      rstName = "EXT_PIN";  break;
+      case ESP_RST_SW:       rstName = "SW_RESTART"; break;
+      case ESP_RST_PANIC:    rstName = "PANIC";    break;
+      case ESP_RST_INT_WDT:  rstName = "INT_WDT";  break;
+      case ESP_RST_TASK_WDT: rstName = "TASK_WDT"; break;
+      case ESP_RST_WDT:      rstName = "WDT";      break;
+      case ESP_RST_DEEPSLEEP:rstName = "DEEPSLEEP";break;
+      case ESP_RST_BROWNOUT: rstName = "BROWNOUT"; break;
+      case ESP_RST_SDIO:     rstName = "SDIO";     break;
+      default:               rstName = "UNKNOWN";  break;
+    }
+    bootLogLine("Reset: " + String(rstName));
+  }
+
   // DIAGNOSTYKA: SprawdĹş czy ENABLE_TFT_DISPLAY jest zdefiniowane
 #ifdef ENABLE_TFT_DISPLAY
   bootLogLine("ENABLE_TFT_DISPLAY - init TFT");
@@ -33168,6 +40246,11 @@ void setup() {
 #endif
   bootLogLine("LittleFS ready: " + String(littleFsReady ? "YES" : "NO"));
   loadPreferences();
+  // Wczytaj trwałą historię rozmów APRS z NVS (wraz z kasowaniem po miesiącu).
+  aprsHistoryLoadFromNvs();
+  // BLE UART (NUS) usuniete - zwalnia ~200 KB DRAM (Bluedroid), co pozwala
+  // TLS mapy HF (dr2w.de) dzialac przy niskim heapie. Mostek WWW->LOGGER
+  // (/api/ble) dziala po HTTP, bez BLE.
 #ifdef BATTERY_MONITORING_ENABLED
   Serial.printf("[PWR] Napiecie po Config load: %.2f V\n", readBatteryVoltage());
 #endif
@@ -33177,6 +40260,13 @@ void setup() {
   gpsApplyConfig();
   if (gpsEnabled) {
     bootLogLine("GPS: UART2 RX=" + String(gpsRxPin) + " TX=" + String(gpsTxPin) + " baud=" + String(gpsBaud));
+  }
+
+  // Task GPS na Core 0: UART2 oprozniany NON-STOP niezaleznie od blokad w loop().
+  gpsSerialMux = xSemaphoreCreateMutex();
+  if (gpsTaskHandle == nullptr) {
+    xTaskCreatePinnedToCore(gpsTask, "GPS_Task", 8192, nullptr, 1, &gpsTaskHandle, 0);
+    Serial.println("[SETUP] GPS task created on Core 0");
   }
   
   // TYMCZASOWA NAPRAWA KONFIGURACJI
@@ -33253,6 +40343,10 @@ void setup() {
     if (connectToWiFi()) {
       bootLogLine("WiFi connected!");
       yield();
+      // AP rownolegly do STA: http://192.168.4.1 dziala zawsze, nawet gdy
+      // telefon ma polaczenie z domowa siecia (router z izolacja klientow).
+      startConcurrentAP();
+      yield();
       updateNTPTime();
       yield();
       connectToCluster();
@@ -33271,6 +40365,12 @@ void setup() {
   setupWebServer();
   yield();
 
+  // fix70: mDNS - panel dostepny po nazwie esp-ham-clock.local (zamiast IP).
+  // Dziala zarowno po WiFi domowej (STA), jak i po AP (192.168.4.1).
+  if (MDNS.begin("esp-ham-clock")) {
+    MDNS.addService("http", "tcp", 80);
+  }
+
   // Create ISS task on Core 0 for non-blocking satellite calculations
   //
   // Stack bumped from 4096 to 16384 bytes: this task performs HTTPS/TLS
@@ -33283,7 +40383,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     issTask,           // Task function
     "ISS_Task",       // Task name
-    24576,            // Stack size (bumped again: SGP4 propagation + TLE fetch added on top of the existing HTTPS work)
+    24576,            // Stack size (SGP4 + HTTPS/TLS; 24K bylo bezpieczne - BLE usuniete, wiec RAM nie trzeba oszczedzac)
     NULL,             // Parameters
     1,                // Priority
     &issTaskHandle,   // Task handle
@@ -33294,58 +40394,55 @@ void setup() {
   
   bootLogLine("System ready!");
   bootLogLine("[BUILD] gzip-fix 388886f 2026-11-05 (LOWCY + historia dekoduja gzip)");
+  bootLogLine("[BUILD] v1.2e-beta GPS/PSK-fix + VHF/UHF 2026-11-18");
+  bootLogLine(String("[BUILD] v1.2e-beta WDT-fix (twarde vTaskDelay(1), propMapFetch prio1) ") + __DATE__ + " " + __TIME__);
+  bootLogLine("[BUILD] v1.2e2 restart-fix: przel. 2m/70cm bez refetcha; PNG do PSRAM, dekod bez NetGuard; debounce 30s");
+  bootLogLine("[BUILD] v1.2e3 WDT-fix: yield co ~2ms w dekozie i co 5ms w pobieraniu (IDLE0); /welcome.jpg wbudowany w LittleFS");
+  bootLogLine("[BUILD] v1.2e4: welcome jako /welcome.bmp (szybki, bez TJpgDec); usuniete przyciski 2m/70cm w VHF/UHF");
+  bootLogLine("[BUILD] v1.2e5: welcome z wersja+autorami; mapa VHF/UHF z granicami panstw");
+  bootLogLine("[BUILD] v1.2e6: welcome - wersja u gory na srodku, autorzy u dolu (bez tytulu)");
+  bootLogLine("[BUILD] v1.2e7: mapa VHF/UHF - czerwona kropka QTH (lokator z ustawien / GPS)");
+  bootLogLine("[BUILD] v1.2e8: welcome bez czarnych paskow - napisy z obrysem wprost na grafice");
+  bootLogLine("[BUILD] v1.2e9: welcome - napisy z cieniem (drop shadow) na grafice, bez paskow");
+  bootLogLine("[BUILD] v1.2e10: dotyk - szybsze reakcje we wszystkich ekranach (debounce 40 ms od podniesienia)");
+  bootLogLine("[BUILD] v1.2e11: nawigacja - strzalki na ekranie LOGGER widoczne; PROPAGACJA przelacza krawedziami");
+  bootLogLine("[BUILD] v1.2e12: VHF/UHF mapa - plain HTTP (dziala przy ~29K RAM); ISS TLE + pozycja bez TLS (SGP4 fallback)");
+  bootLogLine("[BUILD] v1.2e13: pogoda/prognoza/powietrze/open-meteo/zaloty ISS/PSK - plain HTTP (bez TLS, dziala przy niskim RAM)");
+  bootLogLine("[BUILD] v1.2e14: HF dr2w wraca na https (http daje 301->TLS); VHF/pogoda/ISS/PSK plain HTTP; Tecza DOMYSLNA naprawiona");
+  bootLogLine("[BUILD] v1.2e15: PROPAGACJA - dolne przyciski HF/VHF-UHF usuniete; po przejsciu na HF nie zostaje stara mapa VHF (tryb mapy w buforze)");
+  bootLogLine("[BUILD] v1.2e16: LOGGER przez BLE - telefon wpisuje do pol QSO (LOGGER CALL, pisz znaki, OK/X/BACK/TAB)");
+  bootLogLine("[BUILD] v1.2e17: ISS plynie co 1s (SGP4 interpolacja); reset po wgraniu grafiki - yield w dekodzie BMP; GPS watchdog po oproznieniu bufora RX");
+  bootLogLine("[BUILD] v1.2e18: PROPAGACJA - retry mapy HF przy HTTP -1/5xx; NetGuard HF czeka 300ms na TLS (koniec bledu -1 przy przelaczaniu pasm)");
+  bootLogLine("[BUILD] v1.2e19: AP po zalogowaniu do domowej WiFi jest UKRYTE (nie widac ESP32-HAM-CLOCK na liscie); BLE checkbox w WWW (Moduly) - klawiatura telefonu jednym kliknieciem");
+  bootLogLine("[BUILD] v1.2e20: AP ukrywany rowniez gdy juz dzialal (po wczesniejszym portalu konfiguracyjnym) - loop() robi startConcurrentAP() zawsze przy wejsciu w STA");
+  bootLogLine("[BUILD] v1.2e21: BLE checkbox w WWW w KAZDEJ wersji jezykowej (PL/EN/DE/FR/ES/RU) - zakladka Moduly");
+  bootLogLine("[BUILD] v1.2e22: BLE checkbox takze we WBUDOWANYM panelu WWW (getMainHTML, gdy LittleFS nie zawiera index*.html) - checkbox dziala wszedzie");
+  bootLogLine("[BUILD] v1.2e23: ikona klawiatury w sekcji BLE ujednolicona (⌨️) we wszystkich jezykach LittleFS");
+  bootLogLine("[BUILD] v1.2e24: panel WWW pokazuje wersje v1.2e24 zamiast stalej v1.2d (naglowek/stopka)");
+  bootLogLine("[BUILD] v1.2e25: WWW ZAWSZE pokazuje Klawiatura BLE - if LittleFS index.html nie ma ble_enabled, serwowany jest wbudowany panel z checkboxem BLE");
+  bootLogLine("[BUILD] v1.2e29: BLE startuje PO nawiazaniu WiFi (blePoll z loop) - zero abortow coex; WiFi PS MIN_MODEM gdy BLE aktywne");
+  bootLogLine("[BUILD] v1.2e28: BLE + WiFi bez restartow - gdy BLE aktywne uzywany WIFI_PS_MIN_MODEM (modem sleep) zamiast WIFI_PS_NONE");
+  bootLogLine("[BUILD] v1.2e27: streamStaticAsset serwuje .gz tylko gdy jest swiezy (nie starszy niz oryginal); naprawia znikanie sekcji BLE przy starym index.html.gz");
+  bootLogLine("[BUILD] v1.2e26: ladniejsza czcionka FreeSansBold - godzina w naglowku zegara oraz napis ESP32-HAM-CLOCK (klasyczny i nowoczesny); LOAD_GFXFF");
+  bootLogLine("[BUILD] fix05-MARKER: BLE startuje PO WiFi (blePoll); log heap w onConnect/onDisconnect");
   String ipStr = wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
   bootLogLine("IP: " + ipStr);
   
-  // Aktualizuj wyĹ›wietlacz TFT (ekran startowy)
+  // Ekran powitalny: domyslna wiadomosc (tytul/grafika/autorstwo) albo wlasna
+  // grafika /welcome.<ext> wgrana przez WWW. Czeka ~4 s albo do dotkniecia.
 #ifdef ENABLE_TFT_DISPLAY
-  // Ekran powitalny (czarny ekran, bialy tekst) - krotko, dotyk pomija.
-  // Bylo 20 s: dlugi postoj na boot logu, gdy podswietlenie chwilowo siada
-  // przy odczycie flasha, wiec skrocono do 3 s.
-  drawWelcomeScreenYellow();
-  unsigned long welcomeStart = millis();
-  while ((millis() - welcomeStart) < 3000) {
-    uint16_t tx, ty;
-    if (readTouchPoint(tx, ty)) {
-      break;
-    }
-    delay(50);
-  }
-
-  // Ekran splash SP9TNV z opcjÄ… pominiÄ™cia - wyĹ›wietla siÄ™ PO ekranie powitalnym
-  drawSplashScreen();
-  
-  // PokaĹĽ ikonÄ™ baterii od razu na ekranie splash
-#ifdef BATTERY_MONITORING_ENABLED
-  drawBatteryQuickUpdate(true);
-#endif
-  
-  // Czekaj na dotyk lub timeout (3 s, bylo 10 s)
-  unsigned long splashStart = millis();
-  bool splashSkipped = false;
-  unsigned long lastBatteryUpdate = 0;
-  while (!splashSkipped && (millis() - splashStart) < 3000) {
-    uint16_t tx, ty;
-    if (readTouchPoint(tx, ty)) {
-      splashSkipped = true;
-    }
-    // OdĹ›wieĹĽaj ikonÄ™ baterii co 1 sekundÄ™ podczas czekania
-    unsigned long now = millis();
-    if (now - lastBatteryUpdate >= 1000) {
-      lastBatteryUpdate = now;
-      updateBatteryStatus();
-      drawBatteryQuickUpdate(true);
-    }
-    delay(50);
-  }
-  // OdĹ›wieĹĽaj ikonÄ™ baterii co 1 sekundÄ™ podczas czekania
-  unsigned long now = millis();
-  if (now - lastBatteryUpdate >= 1000) {
-    lastBatteryUpdate = now;
-    updateBatteryStatus();
-    drawBatteryQuickUpdate(true);
-  }
   delay(50);
+  // Wyczysc ekran z logow bootu (tftBootPrintLine), zeby powitalny byl czysty.
+  tft.fillScreen(TFT_BLACK);
+  drawWelcomeScreenYellow();
+  {
+    unsigned long welcomeStart = millis();
+    while ((millis() - welcomeStart) < 4000) {
+      uint16_t tx, ty;
+      if (readTouchPoint(tx, ty)) break;
+      delay(20);
+    }
+  }
   bootSequenceActive = false;
   // Boot zakonczony: teraz dopiero wchodzi jasnosc docelowa (z nocnym
   // obnizeniem, jesli aktywne). Podczas bootu PWM byl wymuszony na 100%.
@@ -33387,6 +40484,55 @@ void setup() {
         0                       // Core 0 (UI_Task jest na Core 1)
       );
     }
+
+    // Zadanie tla pobierania mapy propagacji - tez poza UI_Task (TLS + PNG),
+    // zeby przyciski odpowiadaly natychmiast, a mapa ladowala sie w tle.
+    if (propMapFetchTaskHandle == nullptr) {
+      xTaskCreatePinnedToCore(
+        propMapFetchBgTask,
+        "PropMapFetch_Task",
+        24576,                  // HTTPS + TLS (WiFiClientSecure na stosie) + pngle
+                                // 24K bezpieczne; BLE usuniete, wiec jest RAM na TLS
+        nullptr,
+        1,                      // nizszy priorytet niz UI_Task; IDLE0 chronimy twardymi
+                                // vTaskDelay(1) w petli dekodowania (vTaskDelay(0) to za malo)
+        &propMapFetchTaskHandle,
+        0                       // Core 0 (UI_Task jest na Core 1)
+      );
+      // Pobierz mape HF od razu po starcie, gdy wolny DRAM jest wysoki (przed
+      // startem BLE w loop(), ktory zjada ~200 KB). TLS moliwy jest tylko wtedy:
+      // pozniej Free Heap spada do ~45 KB i mbedTLS nie ma ciaglego bloku (~40 KB)
+      // na start_ssl_client -> -32512.
+      propMapFetchReq = true;
+    }
+
+    // Zadanie tla laczenia z DX Cluster - connect() potrafi wisiec ~18 s,
+    // nie moze blokowac loop() (GPS/MQTT w tym samym loop()).
+    if (clusterConnectTaskHandle == nullptr) {
+      xTaskCreatePinnedToCore(
+        clusterConnectBgTask,
+        "ClusterConnect_Task",
+        8192,                   // wystarczy dla connect() + DNS
+        nullptr,
+        1,                      // nizszy priorytet niz UI_Task
+        &clusterConnectTaskHandle,
+        0                       // Core 0 (UI_Task jest na Core 1)
+      );
+    }
+
+    // fix30: watchdog DNS (Core 0, prio 1) - probe co 20 s, reconnect przy
+    // "podlaczonym, ale martwym" WiFi (DNS nie odpowiada).
+    if (netDnsWatchdogTaskHandle == nullptr) {
+      xTaskCreatePinnedToCore(
+        netDnsWatchdogTask,
+        "NetDnsWdog_Task",
+        8192,
+        nullptr,
+        1,
+        &netDnsWatchdogTaskHandle,
+        0
+      );
+    }
   }
 #endif
 }
@@ -33400,6 +40546,15 @@ void loop() {
   
   // Feed watchdog
   yield();
+
+  // Najpierw oprozniaj bufor RX modulu GPS, a dopiero potem oceniaj cisze.
+  // Dzieki temu krotka blokada loop() (fetchHamalert/POTA potrafia zajac kilka
+  // sekund) nie zostaje uznana za "zamilkniecie" - ramki czekajace w buforze
+  // odswiezaja gpsLastSentenceMs i watchdog nie restartuje sprawnego UART2.
+  // Odczyt GPS przeniesiony do GPS_Task na Core 0.
+
+  // Trwała historia APRS - zapis do NVS z debounce (3 s po ostatniej zmianie).
+  aprsHistoryAutoSaveIfNeeded();
 
   // W trybie AP co 3 s odswiez banner z SSID/haslem/IP (takze po wyjsciu z menu).
   static unsigned long lastApBannerMs = 0;
@@ -33432,6 +40587,14 @@ void loop() {
     wifiReconfigure();
   }
 
+  // fix30: reconnect po martwym DNS (ustawiony przez NetDnsWdog_Task; WiFi API
+  // ruszamy tu, w loop(), bo nie jest bezpieczne miedzy taskami).
+  if (netDnsReconnectRequested) {
+    netDnsReconnectRequested = false;
+    wifiReconfigRequested = false;
+    forceWifiReconnect();
+  }
+
   if (restartRequested && (long)(millis() - restartAtMs) >= 0) {
     LOGV_PRINTLN("[LOOP] Restart requested - restarting...");
     delay(50);
@@ -33451,13 +40614,13 @@ void loop() {
     wifiConnected = true;
     Serial.print("STA poĹ‚Ä…czoneĂ˘â‚¬Â¦czone. IP: ");
     Serial.println(WiFi.localIP());
-    // JeĹĽeli wczeĹ›niej byĹ‚ uruchomiony AP do konfiguracji, wyĹ‚Ä…cz go po udanym poĹ‚Ä…czeniu STA,
-    // ĹĽeby nie robiÄ‡ wraĹĽenia "zwiechy" (klient AP traci link przy przeĹ‚Ä…czeniu kanaĹ‚u).
-    if (WiFi.getMode() & WIFI_AP) {
-      Serial.println("WyĹ‚Ä…czam AP (portal) po poĹ‚Ä…czeniu STA. UĹĽyj IP z sieci domowej.");
-      WiFi.softAPdisconnect(true);
-      WiFi.mode(WIFI_STA);
-    }
+    // AP rownolegly do STA (WIFI_AP_STA): http://192.168.4.1 jest dostepny
+    // zawsze (bezposrednio z telefonu), a internet/APRS/mapa ida przez STA.
+    // ZAWSZE restartujemy AP jako UKRYTY (hidden=1) - gdy AP dzialal jako
+    // widoczny portal konfiguracyjny, samo WiFi.mode(WIFI_AP_STA) zostawialo
+    // go widocznym na liscie mimo polaczonego STA.
+    WiFi.mode(WIFI_AP_STA);
+    startConcurrentAP();
     
 
     updateNTPTime();
@@ -33484,6 +40647,7 @@ void loop() {
       checkAlarmTrigger();
     }
     alarmUpdateBuzzer();
+    weatherAlertUpdateBuzzer();
     aprsBeepUpdate();  // "pip-pip-pip" alertu APRS (ten sam piezo; alarm ma priorytet)
     // Koniec jednego dzwonienia: wycisz buzzer po ALARM_RING_DISPLAY_MS. Powtorka
     // jest juz zaplanowana w alarmStartRinging() (alarmNextRingMs), wiec tutaj
@@ -33500,9 +40664,6 @@ void loop() {
     }
   }
 
-  // Odczyt NMEA z modulu GPS + nadpisanie pozycji/lokatora (jesli wlaczone).
-  gpsUpdate();
-
   // ObsĹ‚uga wygaszacza ekranu (Matrix)
   if (tftLock(0)) { checkScreenSaverTimeout(); tftUnlock(); }
   backlightWatchdogLoop();
@@ -33512,11 +40673,14 @@ void loop() {
 
   // JeĹ›li jesteĹ›my offline, zostajemy w AP (portal) Ă˘â‚¬â€ť stabilnie.
   
-  // ObsĹ‚uga Telnet
+  // ObsĹ‚uga Telnet (DX Cluster). Laczenie wykonuje task tla
+// (clusterConnectBgTask) - connect() potrafi wisiec ~18 s i wczesniej
+// blokowal caly loop() (GPS/MQTT przestawaly dzialac).
   if (wifiConnected) {
     if (!telnetConnected) {
-      LOGV_PRINTLN("[LOOP] WiFi OK, prĂłba poĹ‚Ä…czenia z Cluster...");
-      connectToCluster();
+      if (clusterConnectBusy == false) {
+        clusterConnectReq = true;   // nieblokujaco - robote wykonuje task
+      }
     } else {
       handleTelnetData();
     }
@@ -33537,7 +40701,7 @@ void loop() {
         lastPotaApiFetchMs = now;
       } else {
         // nawet przy bĹ‚Ä™dzie aktualizuj czas, by nie spamowaÄ‡ API
-        lastPotaApiFetchMs = now;
+        lastPotaApiFetchMs = now - (POTA_API_FETCH_INTERVAL_MS - 10000UL);  // fix36: retry ~10s
       }
     }
 
@@ -33639,7 +40803,18 @@ void loop() {
         double lat = 0.0;
         double lon = 0.0;
         bool hasLatLon = false;
-        bool ok = fetchCallookCallsignInfo(qrzQueue[i].callsign, grid, country, name, email, qth, lat, lon, hasLatLon);
+        // Pelny lancuch zrodel (jak QRZ popup): QRZ.com -> HamDB -> callook.
+        // Kolejka QRZ pierwotnie uzywa�a tylko callook (tanie, bez logowania),
+        // co gubilo znaki spoza USA. Fallbacki daja wieksza szanse na wynik,
+        // zwlaszcza dla popupu APRS REPLY (SZUKAJ).
+        bool ok = false;
+        if (fetchQrzCallsignInfo(qrzQueue[i].callsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+          ok = true;
+        } else if (fetchHamDbCallsignInfo(qrzQueue[i].callsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+          ok = true;
+        } else if (fetchCallookCallsignInfo(qrzQueue[i].callsign, grid, country, name, email, qth, lat, lon, hasLatLon)) {
+          ok = true;
+        }
         lastQrzLookupMs = now;
         if (ok) {
           updateSpotsWithQrz(qrzQueue[i].callsign, grid, country, name, lat, lon, hasLatLon);
@@ -33655,6 +40830,40 @@ void loop() {
         break; // jedna prĂ„â€šĹ‚ba na iteracjÄ‚â€žĂ˘â€žË
       }
     }
+  // Obsluga wyniku lookupu znaku dla popupu APRS REPLY (SZUKAJ) - async.
+  // loopTask wykonuje pelny lookup (kolejka QRZ + fallbacki powyzej) i zapisuje
+  // wynik w qrzCache; tutaj tylko przenosimy go do stanu popupu. To samo robi
+  // POTA/DX (dane o znaku z callook/HamDB/QRZ bez blokowania UI).
+  if (aprsReplyLookupActive && !aprsReplyLookupDone) {
+    String grid;
+    String country;
+    String name;
+    String email;
+    String qth;
+    double lat = 0.0;
+    double lon = 0.0;
+    bool hasLatLon = false;
+    String src;
+    if (getQrzCacheFresh(aprsReplyLookupWantedCall, grid, country, name, email, qth, lat, lon, hasLatLon, QRZ_CACHE_TTL_MS, &src)) {
+      aprsReplyLookupDone = true;
+      aprsReplyLookupFound = true;
+      aprsReplyLookupInfo = aprsReplyLookupWantedCall;
+      if (name.length() > 0) aprsReplyLookupInfo += "  " + name;
+      if (qth.length() > 0) aprsReplyLookupInfo += " / " + qth;
+      if (grid.length() >= 4) aprsReplyLookupInfo += "  [" + grid + "]";
+      if (aprsReplyLookupInfo.length() > 52) aprsReplyLookupInfo = aprsReplyLookupInfo.substring(0, 52);
+    } else if (isQrzCacheKnownMissing(aprsReplyLookupWantedCall, QRZ_NEGATIVE_TTL_MS)) {
+      // Negatywny wpis (callook/HamDB nie zna znaku). Ko�czymy jako "nie
+      // znaleziono" - nie pytamy o ten znak ponownie przez QRZ_NEGATIVE_TTL.
+      aprsReplyLookupDone = true;
+      aprsReplyLookupFound = false;
+    } else if ((millis() - aprsReplyLookupStartMs) > 15000UL) {
+      // Timeout: nie doczekalismy sie wpisu w cache mimo uplywu 15 s.
+      aprsReplyLookupDone = true;
+      aprsReplyLookupFound = false;
+    }
+  }
+
   }
 
   // Aktualizuj pogodÄ‚â€žĂ˘â€žË (OpenWeather)
@@ -33669,7 +40878,7 @@ void loop() {
     }
 
     // Alerty pogodowe/burzowe (open-meteo) - tylko gdy ktorykolwiek alert wlaczony.
-    if (weatherAlertStormEnabled || weatherAlertWindEnabled) {
+    if (weatherAlertStormEnabled || weatherAlertWindEnabled || weatherAlertSnowEnabled) {
       if (lastWeatherAlertFetchMs == 0 || now - lastWeatherAlertFetchMs > WEATHER_ALERT_FETCH_INTERVAL_MS) {
         lastWeatherAlertFetchOk = fetchOpenMeteoAlerts();
         lastWeatherAlertFetchMs = now;
@@ -33872,12 +41081,12 @@ void loop() {
   
   // Dynamiczne odĹ›wieĹĽanie ekranu ISS co 1 sekundÄ™
 #ifdef ENABLE_TFT_DISPLAY
-  static unsigned long lastIssTftRefresh = 0;
   if (currentScreen == SCREEN_ISS_PASS_TRACKING && tftInitialized && !inMenu) {
-    if (millis() - lastIssTftRefresh >= 1000) {
-      lastIssTftRefresh = millis();
-      if (tftLock(0)) { updateIssDynamicDisplay(); tftUnlock(); }
-    }
+    // fix54: loopTask tylko sygnalizuje odswiezenie; render + pushSprite
+    // 480x320 (~30-60 ms po SPI) robi UI_Task PO odczycie dotyku - rysowanie
+    // z drugiego zadania zawieszalo magistrale SPI / zjadalo tapniecia
+    // ("zawiesza sie na ISS Tracker, nie przechodzi na inny ekran").
+    issDynamicUiPending = true;
   }
 
   // Automatyczne przyciemnianie wieczorem (02.11.2026) - tylko gdy opcja
